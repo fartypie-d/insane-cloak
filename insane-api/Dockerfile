@@ -10,7 +10,7 @@
 #
 # 빌드 전 반드시 vendor/engine 을 채워야 한다: `bash vendor/sync-vendor.sh`
 # (핀 고정된 업스트림 MIT 커밋을 내려받는다 — vendor/UPSTREAM_COMMIT.txt 참조).
-FROM cloakhq/cloakbrowser:0.4.13
+FROM cloakhq/cloakbrowser:0.5.7
 
 # 엔진 런타임 의존성. 업스트림은 최초 사용 시 지연 설치하는데, 컨테이너에서는
 # 콜드 스타트마다 pip 다운로드 비용을 물게 되므로 이미지에 구워 넣는다.

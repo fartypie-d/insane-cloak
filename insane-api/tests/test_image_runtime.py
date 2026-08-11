@@ -15,6 +15,20 @@ def test_mcp_importable():
     assert mcp is not None
 
 
+def test_base_image_version():
+    """베이스 이미지의 cloakbrowser 버전이 지정한 버전이다."""
+    assert importlib.metadata.version("cloakbrowser") == "0.5.7"
+
+
+def test_chromium_binary_present():
+    """베이스 이미지에 Chromium 바이너리가 설치되어 있다."""
+    import cloakbrowser
+
+    binary_info = cloakbrowser.binary_info()
+    print(f"Chromium 버전: {binary_info['version']}")
+    assert binary_info["installed"] is True
+
+
 def test_runtime_versions_pinned():
     """보안 경계 런타임 의존성은 이미지에 정확한 버전으로 고정된다."""
     expected_versions = {
