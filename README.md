@@ -28,22 +28,29 @@ docker compose up -d
 
 ## 구성
 
-```mermaid
-flowchart LR
-    subgraph container["단일 컨테이너 — 자체 Xvfb, 127.0.0.1 전용"]
-        direction LR
-        API[":9223 우회 fetch API (server.py)"] --> G1{{"SSRF 가드"}}
-        G1 --> EX["cloak_executor + cdp_bridge 몽키패치"]
-        EX --> G2{{"SSRF 가드 2차"}}
-        G2 --> CDP[":9222 raw CDP · 스텔스 Chromium 헤디드"]
-    end
-
-    CLI["bin/insane-fetch"] --> API
-    AGT["에이전트 · 스크립트"] --> API
-    PW["Playwright · Puppeteer"] --> CDP
+```
+bin/insane-fetch · 에이전트 · 스크립트
+        │
+        ▼
+  :9223  우회 fetch API (server.py)
+        │   ├─ SSRF 가드 1차 — 사설·loopback·link-local·메타데이터 대상을 403 으로 거부
+        ▼
+  cloak_executor  +  cdp_bridge (임포트 시점 몽키패치)
+        │   ├─ SSRF 가드 2차 — 브라우저 경로가 가드를 건너뛰지 못하게 한 번 더
+        ▼
+  :9222  raw CDP — 스텔스 Chromium, 헤디드, 컨테이너 자체 Xvfb
+        ▲
+        └── Playwright · Puppeteer · chrome-devtools MCP 는 여기에 직접 붙는다
 ```
 
 가드가 **두 겹인 이유**는 아래 [보안](#보안--무엇이든-바꾸기-전에-읽을-것) 절에 있다. 둘 다 유지해야 한다.
+
+`:9222` 에 붙은 브라우저가 실제로 무엇으로 보이는지 — 이 저장소의 컨테이너에서 직접 측정한 값이다:
+
+![스텔스 지문 실측](docs/images/stealth-check.png)
+
+호스트는 GPU 없는 리눅스 서버다. Win32·RTX 4090·Direct3D11 은 전부 위장값이며,
+`navigator.webdriver` 는 false, `cdc_`·selenium 흔적은 0개다.
 
 ## 설치
 
@@ -191,24 +198,53 @@ patch_browser(browser, resolve_config("default", None))   # launch() 가 내부�
 `--help` 가 없어 어떤 호출이든 두 번째 서버를 띄우려다 바인딩 실패하고
 `All Chrome processes terminated` 를 남기며 죽는다. `/usr/local/bin/cloakserve` 소스를 읽을 것.
 
+## 4. MCP — 에이전트 하네스에서 바로 쓰기
+
+[chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) 를 이 컨테이너의
+CDP 에 물리면, Claude Code 같은 에이전트 하네스가 **브라우저를 직접 조작**한다.
+프로젝트 루트에 `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "chrome-devtools": {
+      "command": "npx",
+      "args": ["-y", "chrome-devtools-mcp@latest", "--browserUrl", "http://127.0.0.1:9222"]
+    }
+  }
+}
+```
+
+`--browserUrl` 로 **이미 도는 스텔스 Chromium 에 붙는다** — MCP 서버가 자기 브라우저를 새로
+띄우지 않으므로 지문·로그인 세션이 그대로 유지되고, 헤드리스 서버에 별도 Chrome 을 설치할
+필요도 없다. 이후 에이전트는 페이지 열기·클릭·폼 입력·스크립트 실행·스크린샷·네트워크 로그·
+성능 트레이스·콘솔 확인을 그대로 쓴다.
+
+호출자별로 브라우저 정체성을 격리하려면 fingerprint 를 붙인다:
+
+```json
+"args": ["-y", "chrome-devtools-mcp@latest", "--browserUrl", "http://127.0.0.1:9222?fingerprint=agent1"]
+```
+
+> 위 [스텔스 지문 실측](#구성) 이미지도 이 경로로 측정·촬영한 것이다 — MCP 로 페이지를 열고,
+> `navigator`·WebGL 값을 읽고, 스크린샷을 받았다.
+
+MCP 서버는 원격 브라우저에 붙을 뿐 인증을 더해주지 않는다. `9222` 는 여전히 무인증이므로
+`127.0.0.1` 바인딩을 유지할 것 (위 [보안](#보안--무엇이든-바꾸기-전에-읽을-것) 참조).
+
 ## 동작 원리
 
 `insane-api` 는 업스트림의 에스컬레이션 파이프라인을 무수정으로 돌린다. 위에서부터
 싼 경로를 시도하고, `--selector` 매칭에 실패하면 다음 단계로 내려간다:
 
-```mermaid
-flowchart TD
-    U["요청 URL + selector"] --> P0
-    P0["Phase 0 · 플랫폼 공개 엔드포인트 (yt-dlp · 공식 API)"] -->|미해결| P1
-    P1["Phase 1 · 경량 프로브 (RSS · AMP · mobile · JSON)"] -->|미해결| P2
-    P2["Phase 2 · curl_cffi TLS 위장 (실제 브라우저 JA3 지문)"] -->|미해결| P3
-    P3["Phase 3 · 실제 헤디드 브라우저 (cloakserve 로 CDP 라우팅)"]
-
-    P0 --> V["verdict · trace 배열 · content"]
-    P1 --> V
-    P2 --> V
-    P3 --> V
 ```
+Phase 0   플랫폼별 공개 엔드포인트 (yt-dlp, 공식 API)
+Phase 1   경량 프로브 — RSS / AMP / mobile / JSON 변형
+Phase 2   curl_cffi TLS 위장 (실제 브라우저의 JA3 지문)
+Phase 3   실제 헤디드 브라우저  ← 이 컨테이너의 cloakserve 로 CDP 라우팅
+```
+
+각 단계는 `verdict` 와 `trace[]` 를 남긴다 — 어느 실행기가 무엇을 반환했는지 전부 보인다.
 
 Phase 3 만 브라우저 비용이 든다. 대부분은 그 전에 끝난다.
 
