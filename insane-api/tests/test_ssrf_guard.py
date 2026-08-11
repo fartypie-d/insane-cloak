@@ -2,6 +2,8 @@
 import sys
 import types
 
+import pytest
+
 # 검증 명령은 최신 소스를 /srv에 읽기 전용 마운트한다.
 if "/srv" not in sys.path:
     sys.path.insert(0, "/srv")
@@ -9,6 +11,16 @@ if "/srv" not in sys.path:
 import cloak_executor
 import server
 from engine import safety
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_allow_private(monkeypatch):
+    """주변 환경의 INSANE_ALLOW_PRIVATE 가 가드 동작을 바꾸지 못하게 한다.
+
+    이 변수가 켜져 있으면 cloak_executor 쪽 가드가 실제로 풀린다 — 테스트는
+    그 우연한 환경이 아니라 기본 동작을 고정해야 한다.
+    """
+    monkeypatch.delenv("INSANE_ALLOW_PRIVATE", raising=False)
 
 
 PRIVATE_TARGETS = (
