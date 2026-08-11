@@ -1,10 +1,17 @@
-# insane-cloak — 공용 스텔스 브라우저 + 우회 fetch 컨테이너
+# insane-cloak
 
-헤드리스 개발 서버에서 브라우저가 필요한데 X 디스플레이·GPU·per-user Chrome 설치가
-없는 환경을 위한 단일 컨테이너다. 브라우저는 컨테이너 자체 Xvfb 위에서 **헤디드로**
-돈다(헤드리스 아님 — 안티봇 시스템이 헤디드를 요구하기 때문).
+> **헤드리스 서버에 진짜 브라우저를 놓는다.** X 디스플레이·GPU·per-user Chrome 설치가 없는
+> 개발 서버를 위한 단일 컨테이너다. 브라우저는 컨테이너 자체 Xvfb 위에서 **헤디드로** 돈다
+> (헤드리스 아님 — 안티봇 시스템이 헤디드를 요구하기 때문). 한 컨테이너가 raw CDP 와
+> 우회 fetch API 를 동시에 서빙하고, **어떤 사용자·도구든** 붙어 쓴다.
+
+![license](https://img.shields.io/badge/license-MIT-green)
+![platform](https://img.shields.io/badge/platform-Linux%20%7C%20Docker-blue)
+![chromium](https://img.shields.io/badge/Chromium-146-orange)
+![bind](https://img.shields.io/badge/bind-127.0.0.1%20only-critical)
 
 ```bash
+bash insane-api/vendor/sync-vendor.sh    # 업스트림 MIT 엔진을 핀 커밋에서 가져온다 (빌드 전 1회)
 docker compose up -d
 # 127.0.0.1:9222  raw CDP · 127.0.0.1:9223  우회 fetch API
 ```
@@ -14,12 +21,29 @@ docker compose up -d
 이 저장소를 `containers/browser` 서브모듈로 참조하지만, 키트 없이 이 디렉터리에서 바로
 `docker compose up -d` 해도 동작한다.
 
-한 컨테이너가 두 포트를 서빙한다. **어떤 사용자·도구든** 쓸 수 있다.
-
 | 포트 (localhost 전용) | 내용 |
 |---|---|
 | `127.0.0.1:9222` | CloakBrowser 스텔스 Chromium, 헤디드, raw CDP |
 | `127.0.0.1:9223` | insane-search 우회 파이프라인의 HTTP 서비스 |
+
+## 구성
+
+```mermaid
+flowchart LR
+    subgraph container["단일 컨테이너 — 자체 Xvfb, 127.0.0.1 전용"]
+        direction LR
+        API[":9223 우회 fetch API<br/>server.py"] --> G1{{"SSRF 가드"}}
+        G1 --> EX["cloak_executor<br/>+ cdp_bridge 몽키패치"]
+        EX --> G2{{"SSRF 가드 2차"}}
+        G2 --> CDP[":9222 raw CDP<br/>스텔스 Chromium · 헤디드"]
+    end
+
+    CLI["bin/insane-fetch"] --> API
+    AGT["에이전트 · 스크립트"] --> API
+    PW["Playwright · Puppeteer"] --> CDP
+```
+
+가드가 **두 겹인 이유**는 아래 [보안](#보안--무엇이든-바꾸기-전에-읽을-것) 절에 있다. 둘 다 유지해야 한다.
 
 ## 설치
 
@@ -38,7 +62,15 @@ sudo ln -sf "$PWD/bin/insane-fetch" /usr/local/bin/insane-fetch
 > `vendor/engine/` 은 커밋에 포함하지 않는다 — `sync-vendor.sh` 가 업스트림
 > [insane-search](https://github.com/fivetaku/insane-search)(MIT)의 핀 고정 커밋
 > (`insane-api/vendor/UPSTREAM_COMMIT.txt`)에서 가져온다. 출처가 명확하고 업스트림
-> 갱신이 한 줄로 끝난다.
+> 갱신이 한 줄로 끝난다. **빌드 전에 반드시 한 번 실행할 것** — 빼먹으면 빌드는 성공하고
+> 런타임에 ImportError 로 죽는다.
+
+### compose project 명은 고정돼 있다
+
+`docker-compose.yml` 최상위에 `name: chrome-cdp` 가 박혀 있다. compose 는 기본적으로
+**디렉터리명**으로 project 를 정하는데, 그러면 이 저장소에서 올릴 때와 서브모듈
+(`containers/browser`)로 올릴 때 project 명이 갈리고 **볼륨도 갈려서** Chromium(~200MB)을
+매번 다시 받는다. 이 선언을 지우지 말 것.
 
 ## 화면 보기 (선택 — noVNC 오버레이)
 
@@ -68,7 +100,8 @@ JavaScript 를 실행하고, 이 호스트를 경유해 요청을 보낼 수 있
 안에서만 강제한다. 브라우저 실행기는 넘겨받은 URL 을 그대로 navigate 한다 — 실측:
 `169.254.169.254` 요청이 빈 본문을 반환했지만 실제 Chrome 창은 이미 그 주소로 열려
 있었다. 그래서 검사를 API 경계(`server.py`)에 두고, `cloak_executor.py` 에 두 번째를
-둔다. 그 코드를 건드리면 둘 다 유지할 것.
+둔다. **그 코드를 건드리면 둘 다 유지할 것** — `insane-api/tests/test_ssrf_guard.py` 가
+둘을 각각 회귀 감지한다(아래 [테스트](#테스트) 참조).
 
 가져온 페이지 콘텐츠는 공격자가 제어할 수 있다. LLM 에 넣을 때는 `--wrap` / `"wrap": true`
 를 쓰면 엔진의 신뢰불가-콘텐츠 봉투와 `prompt_injection_risk` 판정을 함께 받는다.
@@ -105,7 +138,7 @@ curl -s -X POST http://127.0.0.1:9223/fetch \
 다른 컨테이너에서는 네트워크에 합류해 서비스 이름으로 부른다:
 
 ```bash
-docker network connect browser_default <your-container>
+docker network connect chrome-cdp_default <your-container>
 # 이후: http://chrome-cdp:9223/fetch  (http://insane-api:9223 도 별칭으로 해석된다)
 ```
 
@@ -134,7 +167,7 @@ with sync_playwright() as pw:
 수명 한계는 `CLOAKSERVE_IDLE_TIMEOUT`(`docker-compose.yml` 에서 1800초). seed 가 그만큼
 유휴이면 Chrome 이 회수되고 프로필 디렉터리가 **삭제**된다 — 세션이 사라진다. 컨테이너
 재시작 때도 사라진다. 더 오래 유지해야 하면 쿠키를 밖으로 내보내 `context.add_cookies()`
-로 복원할 것.
+로 복원할 것. (초 단위 숫자만 유효하다 — `"30m"` 표기는 파싱 실패로 기동 자체가 안 된다.)
 
 기본값(`0`, 비활성)이 더 나쁘다: 아무것도 회수되지 않는다. 실측: 2주 가동에 Chrome
 프로세스 86개·8.4GB.
@@ -160,13 +193,21 @@ patch_browser(browser, resolve_config("default", None))   # launch() 가 내부�
 
 ## 동작 원리
 
-`insane-api` 는 업스트림의 에스컬레이션 파이프라인을 무수정으로 돌린다:
+`insane-api` 는 업스트림의 에스컬레이션 파이프라인을 무수정으로 돌린다. 위에서부터
+싼 경로를 시도하고, `--selector` 매칭에 실패하면 다음 단계로 내려간다:
 
-```
-Phase 0  플랫폼별 공개 엔드포인트 (yt-dlp, 공식 API)
-Phase 1  경량 프로브 — RSS/AMP/mobile/JSON 변형
-Phase 2  curl_cffi TLS 위장 (실제 브라우저의 JA3 지문)
-Phase 3  실제 헤디드 브라우저  ← 이 컨테이너의 cloakserve 로 CDP 라우팅
+```mermaid
+flowchart TD
+    U["요청 URL + selector"] --> P0
+    P0["Phase 0 · 플랫폼별 공개 엔드포인트<br/>yt-dlp · 공식 API"] -->|미해결| P1
+    P1["Phase 1 · 경량 프로브<br/>RSS · AMP · mobile · JSON 변형"] -->|미해결| P2
+    P2["Phase 2 · curl_cffi TLS 위장<br/>실제 브라우저의 JA3 지문"] -->|미해결| P3
+    P3["Phase 3 · 실제 헤디드 브라우저<br/>이 컨테이너의 cloakserve 로 CDP 라우팅"]
+
+    P0 --> V["verdict · trace 배열 · content"]
+    P1 --> V
+    P2 --> V
+    P3 --> V
 ```
 
 Phase 3 만 브라우저 비용이 든다. 대부분은 그 전에 끝난다.
@@ -179,19 +220,44 @@ false, 리눅스 호스트에 윈도우 UA·D3D11 GPU 위장, `cdc_` 흔적 없�
 로그인 벽·페이월에서는 멈추고 "authentication required" 를 보고한다 — 인증을 뚫으려
 시도하지 않는다.
 
+## 테스트
+
+SSRF 이중 가드의 회귀 테스트가 들어 있다. 런타임 의존성이 이미지에만 있으므로
+**컨테이너 안에서** 돌린다:
+
+```bash
+docker exec chrome-cdp python3 -m pytest /srv/tests -q
+```
+
+`tests/` 는 읽기 전용 바인드 마운트라 **테스트를 고쳐도 재빌드가 필요 없다.**
+컨테이너를 띄우지 않고 돌리려면 일회용 컨테이너를 쓴다:
+
+```bash
+docker run --rm \
+  -v "$PWD/insane-api/tests:/srv/tests:ro" \
+  -v "$PWD/insane-api/server.py:/srv/server.py:ro" \
+  -v "$PWD/insane-api/cloak_executor.py:/srv/cloak_executor.py:ro" \
+  local/chrome-cdp:0.11.0 \
+  sh -c "pip install -q --root-user-action=ignore pytest==8.3.5; python3 -m pytest /srv/tests -q"
+```
+
+> 소스 마운트 `-v` 줄을 빼지 말 것. 빼면 이미지에 **구워진 빌드 시점 사본**을 검사하게 되어,
+> 코드를 고쳐도 테스트가 통과하는 거짓 초록이 된다.
+
 ## 레이아웃
 
 ```
-docker-compose.yml          단일 서비스 (두 포트)
+docker-compose.yml          단일 서비스 (두 포트), name: chrome-cdp 고정
 docker-compose.novnc.yml    선택적 화면 뷰어 오버레이
 bin/insane-fetch            CLI
 novnc/                      noVNC 사이드카 (Dockerfile + start-novnc.sh)
 insane-api/                 빌드 컨텍스트
   Dockerfile                베이스 이미지 + 엔진 의존성 + 두 역할
   start-both.sh             cloakserve 와 API 를 띄우고, 하나가 죽으면 컨테이너를 내린다
-  server.py                 stdlib HTTP 프런트엔드
-  cloak_executor.py         CDP 실행기 (업스트림 JS 템플릿과 같은 JSON 봉투를 낸다)
+  server.py                 stdlib HTTP 프런트엔드 (SSRF 가드 1차)
+  cloak_executor.py         CDP 실행기 (SSRF 가드 2차, 업스트림 JS 템플릿과 같은 JSON 봉투)
   cdp_bridge.py             임포트 시점 몽키패치 — 엔진을 CDP 로 돌린다
+  tests/                    pytest — SSRF 이중 가드 회귀
   vendor/                   업스트림 MIT 엔진 (sync-vendor.sh 가 가져온다)
     LICENSE                 업스트림 MIT 라이선스
     UPSTREAM_COMMIT.txt     핀 고정 커밋
@@ -199,13 +265,19 @@ insane-api/                 빌드 컨텍스트
 patches/                    insane-search 플러그인을 직접 쓰는 사람용 CDP 인식 Node 템플릿
 ```
 
-## 크레딧
+## 감사의 글 (Acknowledgements)
 
-우회 엔진: [insane-search](https://github.com/fivetaku/insane-search) by fivetaku,
-MIT (`insane-api/vendor/LICENSE`). 브라우저:
-[CloakBrowser](https://github.com/CloakHQ/CloakBrowser) — MIT 래퍼. 고정된 Chromium
-v146 바이너리는 자유 재배포 빌드라 구독이 필요 없다.
+이 컨테이너는 다음 오픈소스 위에 조합한 것이다:
+
+| 프로젝트 | 역할 | 라이선스 |
+|---|---|---|
+| [insane-search](https://github.com/fivetaku/insane-search) | 우회 fetch 엔진 (`insane-api/vendor/` 에 vendored) | MIT |
+| [CloakBrowser](https://github.com/CloakHQ/CloakBrowser) | 스텔스 Chromium 래퍼 (베이스 이미지) | MIT |
+| [noVNC](https://github.com/novnc/noVNC) | 선택적 화면 뷰어 오버레이 | MPL-2.0 |
+
+고정된 Chromium v146 바이너리는 자유 재배포 빌드라 구독이 필요 없다.
+업스트림 저작권·라이선스 고지는 vendored 트리(`insane-api/vendor/LICENSE`)에 그대로 보존된다.
 
 ## 라이선스
 
-[MIT](./LICENSE). vendored 트리의 업스트림 저작권·라이선스 고지는 그대로 보존된다.
+[MIT](./LICENSE)
