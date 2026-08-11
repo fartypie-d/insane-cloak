@@ -32,10 +32,10 @@ docker compose up -d
 flowchart LR
     subgraph container["단일 컨테이너 — 자체 Xvfb, 127.0.0.1 전용"]
         direction LR
-        API[":9223 우회 fetch API<br/>server.py"] --> G1{{"SSRF 가드"}}
-        G1 --> EX["cloak_executor<br/>+ cdp_bridge 몽키패치"]
+        API[":9223 우회 fetch API (server.py)"] --> G1{{"SSRF 가드"}}
+        G1 --> EX["cloak_executor + cdp_bridge 몽키패치"]
         EX --> G2{{"SSRF 가드 2차"}}
-        G2 --> CDP[":9222 raw CDP<br/>스텔스 Chromium · 헤디드"]
+        G2 --> CDP[":9222 raw CDP · 스텔스 Chromium 헤디드"]
     end
 
     CLI["bin/insane-fetch"] --> API
@@ -199,10 +199,10 @@ patch_browser(browser, resolve_config("default", None))   # launch() 가 내부�
 ```mermaid
 flowchart TD
     U["요청 URL + selector"] --> P0
-    P0["Phase 0 · 플랫폼별 공개 엔드포인트<br/>yt-dlp · 공식 API"] -->|미해결| P1
-    P1["Phase 1 · 경량 프로브<br/>RSS · AMP · mobile · JSON 변형"] -->|미해결| P2
-    P2["Phase 2 · curl_cffi TLS 위장<br/>실제 브라우저의 JA3 지문"] -->|미해결| P3
-    P3["Phase 3 · 실제 헤디드 브라우저<br/>이 컨테이너의 cloakserve 로 CDP 라우팅"]
+    P0["Phase 0 · 플랫폼 공개 엔드포인트 (yt-dlp · 공식 API)"] -->|미해결| P1
+    P1["Phase 1 · 경량 프로브 (RSS · AMP · mobile · JSON)"] -->|미해결| P2
+    P2["Phase 2 · curl_cffi TLS 위장 (실제 브라우저 JA3 지문)"] -->|미해결| P3
+    P3["Phase 3 · 실제 헤디드 브라우저 (cloakserve 로 CDP 라우팅)"]
 
     P0 --> V["verdict · trace 배열 · content"]
     P1 --> V
