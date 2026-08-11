@@ -11,6 +11,9 @@
 ![bind](https://img.shields.io/badge/bind-127.0.0.1%20only-critical)
 
 ```bash
+git clone https://github.com/fartypie-d/insane-cloak.git
+cd insane-cloak
+
 bash insane-api/vendor/sync-vendor.sh    # 업스트림 MIT 엔진을 핀 커밋에서 가져온다 (빌드 전 1회)
 docker compose up -d
 # 127.0.0.1:9222  raw CDP · 127.0.0.1:9223  우회 fetch API
@@ -54,10 +57,35 @@ bin/insane-fetch · 에이전트 · 스크립트
 
 ## 설치
 
+**사전 준비**: Docker (Compose v2 포함) · git. 리눅스 호스트 기준이며 GPU·X 디스플레이·
+per-user Chrome 설치는 필요 없다 — 그게 이 컨테이너의 존재 이유다.
+
+### 단독으로 쓰는 경우
+
 ```bash
+git clone https://github.com/fartypie-d/insane-cloak.git
+cd insane-cloak
+
 bash insane-api/vendor/sync-vendor.sh    # 업스트림 MIT 엔진을 핀 커밋에서 가져온다 (빌드 전 1회)
 docker compose up -d
-docker compose ps
+docker compose ps                        # 최초 기동은 Chromium(~200MB) 다운로드로 몇 분 걸린다
+```
+
+> **모든 명령은 저장소 루트에서 실행한다.** `sync-vendor.sh` 가
+> `No such file or directory` 로 실패하면 대개 `cd insane-cloak` 을 빼먹은 것이다.
+> `pwd` 로 확인하고, `ls insane-api/vendor/` 에 `sync-vendor.sh` 가 보이면 맞는 위치다.
+
+### 서브모듈로 쓰는 경우
+
+[dev-orchestrate-kit](https://github.com/fartypie-d/dev-orchestrate-kit) 등 상위 저장소에서
+`containers/browser` 로 참조할 때:
+
+```bash
+git submodule update --init containers/browser
+cd containers/browser
+
+bash insane-api/vendor/sync-vendor.sh
+docker compose up -d
 ```
 
 `insane-fetch` CLI 를 PATH 에 두려면 (선택):
