@@ -20,6 +20,8 @@
 # Verify: curl -s http://127.0.0.1:9222/json/version
 #         curl -s http://127.0.0.1:9223/health
 
+name: chrome-cdp
+
 services:
   chrome-cdp:
     build: ./insane-api
@@ -50,6 +52,7 @@ services:
       # Chromium 바이너리(~200MB)와 Widevine CDM 은 최초 실행 시 내려받아 여기 캐시된다.
       # 이 볼륨이 없으면 재시작마다 다시 받는다.
       - cloak-cache:/root/.cloakbrowser
+      - ./insane-api/tests:/srv/tests:ro
     # 기본 64MB /dev/shm 로는 웬만한 페이지에서 Chrome 이 죽는다.
     shm_size: "2gb"
     # cloakserve 가 fingerprint 마다 띄우는 Chrome 의 좀비 프로세스를 회수한다.

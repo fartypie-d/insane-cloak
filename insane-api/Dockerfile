@@ -24,7 +24,8 @@ RUN pip install --no-cache-dir --root-user-action=ignore \
         "PyYAML==6.0.3" \
         "yt-dlp==2026.7.4" \
         "beautifulsoup4==4.15.0" \
-        "pypdf==6.14.2"
+        "pypdf==6.14.2" \
+        "pytest==8.3.5"
 
 WORKDIR /srv
 
