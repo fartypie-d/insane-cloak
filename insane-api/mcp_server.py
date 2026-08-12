@@ -14,7 +14,9 @@ from contextlib import asynccontextmanager
 from typing import Any
 from urllib import error as urllib_error
 from urllib import request as urllib_request
+from urllib.parse import urlsplit
 
+import cdp_bridge
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from mcp.server.transport_security import TransportSecuritySettings
@@ -28,6 +30,12 @@ from session import (
     SessionRegistry,
     SessionRegistryError,
 )
+
+
+# browser navigate는 :9223 엔진 경계를 거치지 않으므로 같은 URL 분류기를 직접 사용한다.
+cdp_bridge.install()
+from engine import safety  # noqa: E402  (CDP 브리지를 먼저 설치해야 한다)
+from cloak_executor import _endpoint as _cloak_endpoint  # noqa: E402
 
 
 LOG = logging.getLogger("insane-mcp")
@@ -58,6 +66,25 @@ END_SESSION_DESCRIPTION = (
 SESSIONS_DESCRIPTION = (
     "현재 MCP 연결이 소유한 브라우저 세션과 종료 관측 상태를 보여준다. 다른 연결의 세션을 찾거나 "
     "프로필 경로를 알아내는 용도로 사용하지 말 것."
+)
+GOTO_DESCRIPTION = (
+    "현재 MCP 연결이 소유한 sid의 브라우저를 공개 HTTP(S) URL로 탐색하고 상태를 유지한다. "
+    "단순히 URL 내용만 필요하면 cloak_fetch가 더 싸고 안전하다. chrome-devtools-mcp의 snapshot uid와 "
+    "이 도구의 CSS selector는 좌표계가 호환되지 않으므로 섞어 쓰지 말 것. 상태 혼선을 막기 위해 "
+    "한 흐름에는 한 MCP를 권장하며, 사설·루프백 주소 탐색에는 사용하지 말 것."
+)
+CLICK_DESCRIPTION = (
+    "소유한 sid의 현재 페이지에서 CSS selector를 인간형 마우스 이동 뒤 클릭한다. snapshot uid가 아닌 "
+    "CSS selector만 받으므로 chrome-devtools-mcp 셀렉터와 섞어 쓰지 말 것. 단순 내용 수집이나 다른 MCP "
+    "세션의 페이지 조작에는 사용하지 말 것; 한 흐름에는 한 MCP를 권장한다."
+)
+TYPE_DESCRIPTION = (
+    "소유한 sid의 현재 페이지 CSS selector에 인간형 타이핑 간격으로 텍스트를 입력한다. 비밀값을 불필요하게 "
+    "입력하거나 chrome-devtools-mcp snapshot uid를 전달할 때는 사용하지 말 것. 한 흐름에는 한 MCP를 권장한다."
+)
+SCROLL_DESCRIPTION = (
+    "소유한 sid의 현재 페이지를 인간형 마우스 휠로 스크롤한다. CSS selector나 snapshot uid가 필요한 요소 조작, "
+    "다른 MCP 세션의 조작에는 사용하지 말 것; 한 흐름에는 한 MCP를 권장한다."
 )
 
 
@@ -137,6 +164,45 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
 
     def owns_sid(mcp_session_id: str, sid: str) -> bool:
         return sid in session_sids.get(mcp_session_id, set()) or terminal_sid_owners.get(sid) == mcp_session_id
+
+    async def active_owned_session(sid: str, context: Context):
+        """소유권을 먼저 확인하고 조회로 유휴 회수를 미룬다."""
+        mcp_session_id = _mcp_session_id(context)
+        if not mcp_session_id or not owns_sid(mcp_session_id, sid):
+            return None, _tool_error("현재 MCP 세션이 소유하지 않은 sid입니다")
+        try:
+            return await registry.get(sid), None
+        except SessionNotFoundError as exc:
+            discard_owned_sid(mcp_session_id, sid)
+            remember_terminal_sid(mcp_session_id, sid)
+            return None, _tool_error(f"브라우저 세션이 만료되었거나 존재하지 않습니다: {exc}")
+
+    async def with_human_page(session, operation):
+        """세션의 fingerprint CDP에 다시 붙여 기본 인간형 패치를 적용한다."""
+        try:
+            from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError, async_playwright
+            from cloakbrowser.human import HumanConfig, patch_browser_async
+        except ImportError as exc:  # pragma: no cover - 이미지 런타임 의존성
+            return _tool_error(f"인간형 브라우저 런타임을 불러올 수 없습니다: {exc}")
+
+        playwright = await async_playwright().start()
+        browser = None
+        try:
+            browser = await playwright.chromium.connect_over_cdp(
+                _cloak_endpoint(session.endpoint.split("?", 1)[0], session.profile_dir)
+            )
+            patch_browser_async(browser, HumanConfig())
+            context = browser.contexts[0] if browser.contexts else await browser.new_context()
+            page = context.pages[-1] if context.pages else await context.new_page()
+            return _tool_success(await operation(page))
+        except PlaywrightTimeoutError as exc:
+            return _tool_error(f"브라우저 작업 시간이 초과되었습니다: {exc}")
+        except PlaywrightError as exc:
+            return _tool_error(f"브라우저 상호작용 실패(셀렉터 또는 페이지 상태 확인 필요): {exc}")
+        finally:
+            if browser is not None:
+                await browser.close()
+            await playwright.stop()
 
     @asynccontextmanager
     async def lifespan(_: MCPServer):
@@ -231,6 +297,69 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
                 discard_owned_sid(owner, sid)
         owned = sorted(session_sids.get(owner, set()))
         return _tool_success({"sids": owned, "observability": metrics})
+
+    @server.tool(name="cloak_goto", description=GOTO_DESCRIPTION)
+    async def cloak_goto(sid: str, url: str, context: Context) -> CallToolResult:
+        """엔진 경계 밖 브라우저 탐색에도 SSRF 분류를 강제한다."""
+        if not isinstance(url, str) or not url.strip():
+            return _tool_error("url은 비어 있지 않은 문자열이어야 합니다")
+        url = url.strip()
+        if urlsplit(url).scheme.lower() not in {"http", "https"}:
+            return _tool_error("지원하지 않는 URL 스킴입니다: http 또는 https만 허용됩니다")
+        allowed, reason = safety.classify_url(url, allow_private=False)
+        if not allowed:
+            return _tool_error(f"차단된 대상 URL: {reason}")
+        session, failure = await active_owned_session(sid, context)
+        if failure:
+            return failure
+
+        async def navigate(page):
+            response = await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+            return {"sid": sid, "url": page.url, "status": response.status if response else None}
+
+        return await with_human_page(session, navigate)
+
+    @server.tool(name="cloak_click", description=CLICK_DESCRIPTION)
+    async def cloak_click(sid: str, selector: str, context: Context) -> CallToolResult:
+        session, failure = await active_owned_session(sid, context)
+        if failure:
+            return failure
+        if not isinstance(selector, str) or not selector.strip():
+            return _tool_error("selector는 비어 있지 않은 CSS 문자열이어야 합니다")
+
+        async def click(page):
+            await page.click(selector, timeout=15_000)
+            return {"sid": sid, "selector": selector, "status": "clicked"}
+
+        return await with_human_page(session, click)
+
+    @server.tool(name="cloak_type", description=TYPE_DESCRIPTION)
+    async def cloak_type(sid: str, selector: str, text: str, context: Context) -> CallToolResult:
+        session, failure = await active_owned_session(sid, context)
+        if failure:
+            return failure
+        if not isinstance(selector, str) or not selector.strip() or not isinstance(text, str):
+            return _tool_error("selector와 text는 유효한 문자열이어야 합니다")
+
+        async def type_text(page):
+            await page.type(selector, text, timeout=15_000)
+            return {"sid": sid, "selector": selector, "characters": len(text), "status": "typed"}
+
+        return await with_human_page(session, type_text)
+
+    @server.tool(name="cloak_scroll", description=SCROLL_DESCRIPTION)
+    async def cloak_scroll(sid: str, delta_y: float, context: Context) -> CallToolResult:
+        session, failure = await active_owned_session(sid, context)
+        if failure:
+            return failure
+        if isinstance(delta_y, bool) or not isinstance(delta_y, (int, float)) or not -10_000 <= delta_y <= 10_000:
+            return _tool_error("delta_y는 -10000~10000 범위의 숫자여야 합니다")
+
+        async def scroll(page):
+            await page.mouse.wheel(0, delta_y)
+            return {"sid": sid, "delta_y": delta_y, "status": "scrolled"}
+
+        return await with_human_page(session, scroll)
 
     return server
 
