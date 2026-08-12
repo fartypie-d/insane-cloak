@@ -252,6 +252,52 @@ async def test_navigation_classification_timeout_is_fail_closed(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_goto_precheck_does_not_block_event_loop(monkeypatch):
+    """실제 cloak_goto의 사전 분류가 느려도 다른 코루틴을 멈추면 안 된다."""
+    def slow_classify_url(url, allow_private):
+        time.sleep(0.15)
+        return True, "public"
+
+    monkeypatch.setattr(mcp_server.safety, "classify_url", slow_classify_url)
+    registry = SessionRegistry(cdp_url=CDP_URL, max_sessions=2, idle_timeout=60)
+    ticks = 0
+
+    async def heartbeat():
+        nonlocal ticks
+        for _ in range(10):
+            await __import__("asyncio").sleep(0.01)
+            ticks += 1
+
+    with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
+        owner = _initialize(client)
+        result, _ = await __import__("asyncio").gather(
+            __import__("asyncio").to_thread(_call, client, owner, "cloak_goto", {"sid": "missing", "url": EXAMPLE_URL}),
+            heartbeat(),
+        )
+    assert result["isError"] is True
+    assert ticks == 10
+
+
+@pytest.mark.anyio
+async def test_real_3xx_redirect_to_private_is_blocked(monkeypatch):
+    """가짜 fulfill이 아닌 프로브 내부 실제 302의 다음 홉을 Fetch가 차단한다."""
+    origin = "http://127.0.0.1:18081/redirect"
+    private_url = "http://127.0.0.1:9222/json/version"
+
+    def classify(url, allow_private):
+        return (url != private_url, "사설 대상" if url == private_url else "probe origin")
+
+    monkeypatch.setattr(mcp_server.safety, "classify_url", classify)
+    registry = SessionRegistry(cdp_url=CDP_URL, max_sessions=2, idle_timeout=60)
+    with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
+        owner = _initialize(client)
+        sid = json.loads(_call(client, owner, "cloak_session_new", {})["content"][0]["text"])["sid"]
+        result = _call(client, owner, "cloak_goto", {"sid": sid, "url": origin})
+    assert result["isError"] is True
+    assert private_url in result["content"][0]["text"]
+
+
+@pytest.mark.anyio
 async def test_human_page_cleanup_runs_each_step_after_preceding_failure():
     """route 해제 실패 뒤에도 브라우저와 Playwright 종료가 각각 수행돼야 한다."""
     calls = []
@@ -276,9 +322,8 @@ async def test_human_page_cleanup_runs_each_step_after_preceding_failure():
 
 
 @pytest.mark.anyio
-@pytest.mark.xfail(strict=True, reason="Task 4b에서 세션 수명 가드로 전환할 때까지 지연 탐색은 차단되지 않는다")
-async def test_delayed_navigation_is_not_yet_guarded():
-    """현재 동작 문서화: 호출 반환 뒤 setTimeout 탐색은 아직 가드 범위 밖이다."""
+async def test_delayed_navigation_is_blocked():
+    """도구 반환 뒤의 지연 탐색도 세션 수명 Fetch 가드가 차단해야 한다."""
     registry = SessionRegistry(cdp_url=CDP_URL, max_sessions=2, idle_timeout=60)
     private_url = "http://127.0.0.1:9222/json/version"
     with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
@@ -294,7 +339,9 @@ async def test_delayed_navigation_is_not_yet_guarded():
                 private_url,
             )
             result = _call(client, owner, "cloak_click", {"sid": sid, "selector": "#delayed"})
-            assert result["isError"] is True, result
+            assert result.get("isError") is not True, result
+            await page.wait_for_timeout(1200)
+            assert private_url not in page.url
         finally:
             await browser.close()
             await playwright.stop()

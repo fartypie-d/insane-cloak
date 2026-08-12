@@ -76,6 +76,7 @@ class BrowserSession:
 class _StoredSession:
     metadata: BrowserSession
     browser: BrowserConnection
+    resource: Any | None = None
 
 
 def _positive_number(value: str, name: str) -> float:
@@ -129,6 +130,11 @@ class _PlaywrightBrowser:
     def __init__(self, browser: Any, playwright: Any) -> None:
         self._browser = browser
         self._playwright = playwright
+
+    @property
+    def browser(self) -> Any:
+        """세션 수명 가드를 설치할 실제 Playwright 브라우저 핸들이다."""
+        return self._browser
 
     async def close(self) -> None:
         try:
@@ -206,6 +212,7 @@ class SessionRegistry:
             except Exception:
                 LOG.exception("세션 리퍼 종료 대기 중 예외가 발생했습니다")
         for stored in sessions:
+            await self._close_resource(stored.resource, "레지스트리 종료")
             await self._close_safely(stored.browser, "레지스트리 종료")
 
     async def create(self, profile_dir: str) -> BrowserSession:
@@ -251,12 +258,45 @@ class SessionRegistry:
             self._sessions[sid] = replace(stored, metadata=metadata)
             return metadata
 
+    async def get_connection(self, sid: str) -> BrowserConnection:
+        """가드가 설치된 장기 CDP 연결을 반환하고 유휴 시각을 갱신한다."""
+        async with self._lock:
+            stored = self._sessions.get(sid)
+            if stored is None:
+                raise SessionNotFoundError(f"활성 세션이 없습니다: {sid}")
+            metadata = replace(stored.metadata, last_used_at=time.monotonic())
+            self._sessions[sid] = replace(stored, metadata=metadata)
+            return stored.browser
+
+    async def attach_resource(self, sid: str, resource: Any) -> None:
+        """세션 종료·유휴 회수 시 함께 정리할 가드를 연결한다."""
+        async with self._lock:
+            stored = self._sessions.get(sid)
+            if stored is None:
+                raise SessionNotFoundError(f"활성 세션이 없습니다: {sid}")
+            if stored.resource is not None:
+                raise SessionRegistryError("세션 탐색 가드가 이미 연결되어 있습니다")
+            self._sessions[sid] = replace(stored, resource=resource)
+
+    async def get_resource(self, sid: str) -> Any:
+        """가드 없는 세션은 탐색을 fail-closed로 거부한다."""
+        async with self._lock:
+            stored = self._sessions.get(sid)
+            if stored is None:
+                raise SessionNotFoundError(f"활성 세션이 없습니다: {sid}")
+            if stored.resource is None:
+                raise SessionRegistryError("세션 탐색 가드가 준비되지 않았습니다")
+            metadata = replace(stored.metadata, last_used_at=time.monotonic())
+            self._sessions[sid] = replace(stored, metadata=metadata)
+            return stored.resource
+
     async def end(self, sid: str) -> SessionEndResult:
         """종료는 멱등적이며, 회수됨과 미존재를 결과값으로 구분한다."""
         async with self._lock:
             stored = self._sessions.pop(sid, None)
             if stored is None:
                 return SessionEndResult.REAPED if sid in self._reaped_sids else SessionEndResult.NOT_FOUND
+        await self._close_resource(stored.resource, "세션 종료")
         await self._close(stored.browser)
         return SessionEndResult.CLOSED
 
@@ -289,6 +329,7 @@ class SessionRegistry:
             while len(self._reaped_sids) > REAPED_SID_LIMIT:
                 self._reaped_sids.popitem(last=False)
         for stored in sessions:
+            await self._close_resource(stored.resource, "유휴 세션 회수")
             await self._close_safely(stored.browser, "유휴 세션 회수")
         return tuple(expired)
 
@@ -309,3 +350,14 @@ class SessionRegistry:
             await cls._close(browser)
         except Exception:
             LOG.exception("%s 중 브라우저 연결 종료에 실패했습니다", operation)
+
+    @classmethod
+    async def _close_resource(cls, resource: Any | None, operation: str) -> None:
+        if resource is None:
+            return
+        try:
+            result = resource.close()
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            LOG.exception("%s 중 세션 탐색 가드 종료에 실패했습니다", operation)

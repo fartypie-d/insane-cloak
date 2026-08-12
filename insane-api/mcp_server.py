@@ -141,8 +141,67 @@ def _blocked_navigation_error(blocked_navigations: list[tuple[str, str]]) -> Cal
     return _tool_error(f"차단된 대상 URL: {details}{suffix}")
 
 
+class _HumanPageGuard:
+    """세션 수명 동안 CDP Fetch로 모든 문서 탐색 홉을 fail-closed 처리한다."""
+
+    def __init__(self, context: Any, page: Any, cdp: Any) -> None:
+        self.context = context
+        self.page = page
+        self.cdp = cdp
+        self.blocked_navigations: list[tuple[str, str]] = []
+        self._pending: set[asyncio.Task[None]] = set()
+        self._closed = False
+
+    async def install(self) -> None:
+        loop = asyncio.get_running_loop()
+
+        def schedule(event: dict[str, Any]) -> None:
+            task = loop.create_task(self._handle_pause(event))
+            self._pending.add(task)
+            task.add_done_callback(self._pending.discard)
+
+        self.cdp.on("Fetch.requestPaused", schedule)
+        # 문서 탐색만 멈춰 서브리소스 지연과 스텔스 표면 변경을 최소화한다.
+        await self.cdp.send("Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": "Request"}]})
+
+    async def _handle_pause(self, event: dict[str, Any]) -> None:
+        request_id = event["requestId"]
+        url = event["request"]["url"]
+        try:
+            allowed, reason = await classify_navigation_url(url)
+            if not allowed:
+                self.blocked_navigations.append((url, reason))
+                await self.cdp.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "BlockedByClient"})
+                return
+            await self.cdp.send("Fetch.continueRequest", {"requestId": request_id})
+        except Exception:
+            LOG.exception("CDP 탐색 가드 처리 실패: %s", url)
+            self.blocked_navigations.append((url, "가드 처리 실패"))
+            try:
+                await self.cdp.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "BlockedByClient"})
+            except Exception:
+                LOG.exception("CDP 탐색 차단 요청도 실패했습니다: %s", url)
+
+    async def close(self) -> None:
+        self._closed = True
+        if self._pending:
+            await asyncio.gather(*tuple(self._pending), return_exceptions=True)
+        await self.cdp.send("Fetch.disable")
+
+
+class _UnavailableHumanPageGuard:
+    """CDP 핸들이 없는 레지스트리 단위 테스트 연결의 명시적 비탐색 가드다."""
+
+    def __init__(self) -> None:
+        self.page = None
+        self.blocked_navigations: list[tuple[str, str]] = []
+
+    async def close(self) -> None:
+        return None
+
+
 async def cleanup_human_page(playwright: Any, browser: Any, context: Any, route_handler: Any) -> None:
-    """정리 단계 하나가 실패해도 뒤의 브라우저·드라이버 정리를 계속한다."""
+    """호환용 정리 함수: 세션 수명 가드는 레지스트리가 종료한다."""
     if context is not None and route_handler is not None:
         try:
             await context.unroute("**/*", route_handler)
@@ -235,58 +294,40 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
         session: Any,
         operation: Callable[[Any], Awaitable[dict[str, Any]]],
     ) -> CallToolResult:
-        """세션의 fingerprint CDP에 다시 붙여 기본 인간형 패치를 적용한다."""
+        """세션 생성 시 설치한 인간형 페이지와 수명 가드를 재사용한다."""
         try:
-            from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError, async_playwright
-            from cloakbrowser.human import ActionabilityError, HumanConfig, patch_browser_async
-        except ImportError as exc:  # pragma: no cover - 이미지 런타임 의존성
-            return _tool_error(f"인간형 브라우저 런타임을 불러올 수 없습니다: {_exception_text(exc)}")
-
-        playwright = await async_playwright().start()
-        browser = None
-        context = None
-        route_handler = None
-        blocked_navigations: list[tuple[str, str]] = []
-        try:
-            browser = await playwright.chromium.connect_over_cdp(
-                _cloak_endpoint(session.endpoint.split("?", 1)[0], session.profile_dir)
-            )
-            patch_browser_async(browser, HumanConfig())
-            context = browser.contexts[0] if browser.contexts else await browser.new_context()
-            page = context.pages[-1] if context.pages else await context.new_page()
-            async def guard_navigation(route: Any) -> None:
-                request = route.request
-                if not request.is_navigation_request():
-                    await route.continue_()
-                    return
-                allowed, reason = await classify_navigation_url(request.url)
-                if not allowed:
-                    blocked_navigations.append((request.url, reason))
-                    await route.abort()
-                    return
-                await route.continue_()
-
-            route_handler = guard_navigation
-            # 이 route는 도구 호출 범위에서만 유지된다. 반환 뒤 setTimeout 탐색은 막지 못하며 Task 4b에서 세션 수명 가드로 전환한다.
-            await context.route("**/*", route_handler)
-            result = await operation(page)
-            # 인간형 click은 탐색 완료를 기다리지 않을 수 있으므로, 라우트 abort 결과를 관측한다.
-            await page.wait_for_timeout(250)
-            if blocked_navigations:
-                return _blocked_navigation_error(blocked_navigations)
+            guard = await registry.get_resource(session.sid)
+            if guard.page is None:
+                return _tool_error("세션 탐색 가드가 준비되지 않았습니다")
+            result = await operation(guard.page)
+            await guard.page.wait_for_timeout(250)
+            if guard.blocked_navigations:
+                blocked = list(guard.blocked_navigations)
+                guard.blocked_navigations.clear()
+                return _blocked_navigation_error(blocked)
             return _tool_success(result)
-        except PlaywrightTimeoutError as exc:
-            if blocked_navigations:
-                return _blocked_navigation_error(blocked_navigations)
-            return _tool_error(f"브라우저 작업 시간이 초과되었습니다: {_exception_text(exc)}")
-        except ActionabilityError as exc:
-            return _tool_error(f"브라우저 상호작용 실패(셀렉터 또는 페이지 상태 확인 필요): {_exception_text(exc)}")
-        except PlaywrightError as exc:
-            if blocked_navigations:
-                return _blocked_navigation_error(blocked_navigations)
-            return _tool_error(f"브라우저 상호작용 실패(셀렉터 또는 페이지 상태 확인 필요): {_exception_text(exc)}")
-        finally:
-            await cleanup_human_page(playwright, browser, context, route_handler)
+        except Exception as exc:
+            try:
+                from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
+                from cloakbrowser.human import ActionabilityError
+            except ImportError:
+                return _tool_error(f"인간형 브라우저 런타임을 불러올 수 없습니다: {_exception_text(exc)}")
+            if isinstance(exc, (PlaywrightTimeoutError, PlaywrightError)):
+                try:
+                    guard = await registry.get_resource(session.sid)
+                    if guard.blocked_navigations:
+                        blocked = list(guard.blocked_navigations)
+                        guard.blocked_navigations.clear()
+                        return _blocked_navigation_error(blocked)
+                except (SessionNotFoundError, SessionRegistryError):
+                    pass
+                return _tool_error(f"브라우저 작업 시간이 초과되었습니다: {_exception_text(exc)}")
+            if isinstance(exc, ActionabilityError):
+                return _tool_error(f"브라우저 상호작용 실패(셀렉터 또는 페이지 상태 확인 필요): {_exception_text(exc)}")
+            if isinstance(exc, SessionRegistryError):
+                return _tool_error(f"세션 탐색 가드 오류: {_exception_text(exc)}")
+            LOG.exception("세션 인간형 페이지 작업 실패")
+            return _tool_error(f"브라우저 작업 실패: {_exception_text(exc)}")
 
     @asynccontextmanager
     async def lifespan(_: MCPServer):
@@ -347,9 +388,28 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
             return _tool_error("현재 MCP 세션의 추적 가능한 sid 상한에 도달했습니다")
         try:
             created = await registry.create(_profile_for_mcp_session(mcp_session_id))
+            connection = await registry.get_connection(created.sid)
+            browser = getattr(connection, "browser", None)
+            if browser is None:
+                guard = _UnavailableHumanPageGuard()
+            else:
+                from cloakbrowser.human import HumanConfig, patch_browser_async
+                patch_browser_async(browser, HumanConfig())
+                browser_context = browser.contexts[0] if browser.contexts else await browser.new_context()
+                page = browser_context.pages[-1] if browser_context.pages else await browser_context.new_page()
+                guard = _HumanPageGuard(browser_context, page, await browser_context.new_cdp_session(page))
+                await guard.install()
+            await registry.attach_resource(created.sid, guard)
         except MaxSessionsExceededError as exc:
             return _tool_error(f"브라우저 세션 상한 초과: {_exception_text(exc)}")
         except (InvalidSessionConfigurationError, SessionRegistryError) as exc:
+            if 'created' in locals():
+                await registry.end(created.sid)
+            return _tool_error(f"브라우저 세션 생성 실패: {_exception_text(exc)}")
+        except Exception as exc:
+            if 'created' in locals():
+                await registry.end(created.sid)
+            LOG.exception("세션 탐색 가드 설치 실패")
             return _tool_error(f"브라우저 세션 생성 실패: {_exception_text(exc)}")
         session_sids.setdefault(mcp_session_id, set()).add(created.sid)
         return _tool_success({"sid": created.sid, "status": "created"})
@@ -390,7 +450,7 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
         url = url.strip()
         if urlsplit(url).scheme.lower() not in {"http", "https"}:
             return _tool_error("지원하지 않는 URL 스킴입니다: http 또는 https만 허용됩니다")
-        allowed, reason = safety.classify_url(url, allow_private=False)
+        allowed, reason = await classify_navigation_url(url)
         if not allowed:
             return _tool_error(f"차단된 대상 URL: {reason}")
         session, failure = await active_owned_session(sid, context)

@@ -27,6 +27,20 @@ class FailingCloseBrowser(FakeBrowser):
         raise RuntimeError("close failed")
 
 
+class FakeGuard:
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class FailingGuard(FakeGuard):
+    async def close(self) -> None:
+        self.closed = True
+        raise RuntimeError("guard close failed")
+
+
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
@@ -44,6 +58,46 @@ async def test_create_get_updates_last_used_and_end_closes_session() -> None:
     assert fetched.sid == session.sid
     assert fetched.last_used_at > session.last_used_at
     assert await registry.end(session.sid) is SessionEndResult.CLOSED
+    assert browser.closed is True
+
+
+@pytest.mark.anyio
+async def test_session_close_releases_connection() -> None:
+    browser = FakeBrowser()
+    guard = FakeGuard()
+    registry = SessionRegistry(browser_factory=lambda endpoint: browser, max_sessions=1, idle_timeout=1)
+    created = await registry.create("/tmp/profile-a")
+    await registry.attach_resource(created.sid, guard)
+
+    assert await registry.end(created.sid) is SessionEndResult.CLOSED
+    assert guard.closed is True
+    assert browser.closed is True
+
+
+@pytest.mark.anyio
+async def test_idle_reaper_releases_connection() -> None:
+    browser = FakeBrowser()
+    guard = FakeGuard()
+    registry = SessionRegistry(browser_factory=lambda endpoint: browser, max_sessions=1, idle_timeout=0.001)
+    created = await registry.create("/tmp/profile-a")
+    await registry.attach_resource(created.sid, guard)
+    await asyncio.sleep(0.01)
+
+    assert created.sid in await registry.reap_idle()
+    assert guard.closed is True
+    assert browser.closed is True
+
+
+@pytest.mark.anyio
+async def test_guard_close_failure_does_not_prevent_connection_release() -> None:
+    browser = FakeBrowser()
+    guard = FailingGuard()
+    registry = SessionRegistry(browser_factory=lambda endpoint: browser, max_sessions=1, idle_timeout=1)
+    created = await registry.create("/tmp/profile-a")
+    await registry.attach_resource(created.sid, guard)
+
+    assert await registry.end(created.sid) is SessionEndResult.CLOSED
+    assert guard.closed is True
     assert browser.closed is True
 
 
