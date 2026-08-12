@@ -19,15 +19,9 @@ FROM cloakhq/cloakbrowser:0.5.7
 #   yt-dlp         → 미디어 추출 (Phase 0)
 #   beautifulsoup4 → 셀렉터 검증. 없으면 모든 verdict 가 `bs4_missing` 으로 저하된다
 #   pypdf          → PDF 콘텐츠 구제 (`pypdf_missing`)
-#   mcp            → MCP SDK (Phase 2)
-RUN pip install --no-cache-dir --root-user-action=ignore \
-        "curl_cffi==0.15.0" \
-        "PyYAML==6.0.3" \
-        "yt-dlp==2026.7.4" \
-        "beautifulsoup4==4.15.0" \
-        "pypdf==6.14.2" \
-        "pytest==8.3.5" \
-        "mcp==2.0.0"
+#   mcp            → MCP SDK (Phase 2). 전이 의존성도 requirements.txt에 고정한다.
+COPY requirements.txt /srv/requirements.txt
+RUN pip install --no-cache-dir --root-user-action=ignore -r /srv/requirements.txt
 
 WORKDIR /srv
 
