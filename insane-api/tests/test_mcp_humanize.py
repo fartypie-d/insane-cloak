@@ -3,6 +3,7 @@ import json
 import os
 import statistics
 import sys
+import time
 
 import pytest
 from starlette.testclient import TestClient
@@ -177,7 +178,7 @@ async def test_click_cannot_pivot_to_private_target():
 
 
 @pytest.mark.anyio
-async def test_goto_blocks_private_redirect():
+async def test_click_triggered_js_navigation_to_private_target_is_blocked():
     registry = SessionRegistry(cdp_url=CDP_URL, max_sessions=2, idle_timeout=60)
     private_url = "http://127.0.0.1:9222/json/version"
     with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
@@ -211,3 +212,89 @@ async def test_click_missing_selector_returns_distinct_error():
         result = _call(client, owner, "cloak_click", {"sid": sid, "selector": "#does-not-exist"})
     assert result["isError"] is True
     assert "셀렉터 또는 페이지 상태 확인 필요" in result["content"][0]["text"]
+
+
+@pytest.mark.anyio
+async def test_slow_dns_does_not_block_event_loop(monkeypatch):
+    """느린 동기 DNS 분류가 실행 루프의 다른 코루틴을 멈추지 않아야 한다."""
+    def slow_classify_url(url, allow_private):
+        time.sleep(0.15)
+        return True, "public"
+
+    monkeypatch.setattr(mcp_server.safety, "classify_url", slow_classify_url)
+    ticks = 0
+
+    async def heartbeat():
+        nonlocal ticks
+        for _ in range(10):
+            await __import__("asyncio").sleep(0.01)
+            ticks += 1
+
+    classification, _ = await __import__("asyncio").gather(
+        mcp_server.classify_navigation_url("https://example.com/"), heartbeat()
+    )
+
+    assert classification == (True, "public")
+    assert ticks == 10
+
+
+@pytest.mark.anyio
+async def test_navigation_classification_timeout_is_fail_closed(monkeypatch):
+    """가드의 분류 시간 초과는 허용하지 않고 구분 가능한 사유로 차단한다."""
+    def slow_classify_url(url, allow_private):
+        time.sleep(0.1)
+        return True, "public"
+
+    monkeypatch.setattr(mcp_server.safety, "classify_url", slow_classify_url)
+    monkeypatch.setattr(mcp_server, "NAVIGATION_CLASSIFY_TIMEOUT_SECONDS", 0.01)
+
+    assert await mcp_server.classify_navigation_url("https://example.com/") == (False, "분류 시간 초과")
+
+
+@pytest.mark.anyio
+async def test_human_page_cleanup_runs_each_step_after_preceding_failure():
+    """route 해제 실패 뒤에도 브라우저와 Playwright 종료가 각각 수행돼야 한다."""
+    calls = []
+
+    class Context:
+        async def unroute(self, pattern, handler):
+            calls.append("unroute")
+            raise RuntimeError("unroute failed")
+
+    class Browser:
+        async def close(self):
+            calls.append("close")
+            raise RuntimeError("close failed")
+
+    class Playwright:
+        async def stop(self):
+            calls.append("stop")
+
+    await mcp_server.cleanup_human_page(Playwright(), Browser(), Context(), object())
+
+    assert calls == ["unroute", "close", "stop"]
+
+
+@pytest.mark.anyio
+@pytest.mark.xfail(strict=True, reason="Task 4b에서 세션 수명 가드로 전환할 때까지 지연 탐색은 차단되지 않는다")
+async def test_delayed_navigation_is_not_yet_guarded():
+    """현재 동작 문서화: 호출 반환 뒤 setTimeout 탐색은 아직 가드 범위 밖이다."""
+    registry = SessionRegistry(cdp_url=CDP_URL, max_sessions=2, idle_timeout=60)
+    private_url = "http://127.0.0.1:9222/json/version"
+    with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
+        owner = _initialize(client)
+        sid = json.loads(_call(client, owner, "cloak_session_new", {})["content"][0]["text"])["sid"]
+        assert _call(client, owner, "cloak_goto", {"sid": sid, "url": EXAMPLE_URL}).get("isError") is not True
+        endpoint = (await registry.get(sid)).endpoint
+        playwright, browser = await _connect_or_skip(endpoint)
+        try:
+            page = browser.contexts[0].pages[-1]
+            await page.evaluate(
+                """url => { document.body.innerHTML = '<button id="delayed">delayed</button>'; document.querySelector('#delayed').onclick = () => setTimeout(() => location.href = url, 800); }""",
+                private_url,
+            )
+            result = _call(client, owner, "cloak_click", {"sid": sid, "selector": "#delayed"})
+            assert result["isError"] is True, result
+        finally:
+            await browser.close()
+            await playwright.stop()

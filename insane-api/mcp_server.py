@@ -2,6 +2,7 @@
 """로컬 전용 MCP 도구와 :9223 우회 fetch 프록시를 제공한다."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -49,6 +50,9 @@ INTERACTION_TIMEOUT_MS = 15_000
 MAX_TYPE_TEXT_LENGTH = 8_192
 MAX_SCROLL_DELTA_Y = 10_000
 MAX_EXCEPTION_TEXT_LENGTH = 512
+# DNS 해석은 libc 재시도에 따라 장시간 멈출 수 있으므로 가드의 판정 대기 시간을 제한한다.
+NAVIGATION_CLASSIFY_TIMEOUT_SECONDS = 2.0
+MAX_BLOCKED_NAVIGATIONS_REPORTED = 16
 _PROFILE_SECRET = secrets.token_bytes(32)
 # MCP 연결 종료 훅이 전송 계층에 없으므로 소유권 추적 메모리를 명시적으로 제한한다.
 MAX_MCP_SESSION_OWNERS = 256
@@ -114,6 +118,45 @@ def _tool_success(value: dict[str, Any]) -> CallToolResult:
 def _exception_text(exc: BaseException) -> str:
     """외부 예외 메시지가 MCP 응답을 과도하게 키우지 않도록 제한한다."""
     return str(exc)[:MAX_EXCEPTION_TEXT_LENGTH]
+
+
+async def classify_navigation_url(url: str) -> tuple[bool, str]:
+    """탐색 URL 분류를 이벤트 루프 밖에서 제한 시간 안에 수행한다."""
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(safety.classify_url, url, allow_private=False),
+            timeout=NAVIGATION_CLASSIFY_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        # 일반 fetch 분류기는 DNS 실패를 허용할 수 있지만, CDP 가드에서는 판정 불가를 차단한다.
+        return False, "분류 시간 초과"
+
+
+def _blocked_navigation_error(blocked_navigations: list[tuple[str, str]]) -> CallToolResult:
+    """누적된 탐색 차단 내역을 제한된 크기로 호출자에게 돌려준다."""
+    reported = blocked_navigations[:MAX_BLOCKED_NAVIGATIONS_REPORTED]
+    details = "; ".join(f"{url} ({reason})" for url, reason in reported)
+    omitted = len(blocked_navigations) - len(reported)
+    suffix = f"; 추가 {omitted}건 생략" if omitted else ""
+    return _tool_error(f"차단된 대상 URL: {details}{suffix}")
+
+
+async def cleanup_human_page(playwright: Any, browser: Any, context: Any, route_handler: Any) -> None:
+    """정리 단계 하나가 실패해도 뒤의 브라우저·드라이버 정리를 계속한다."""
+    if context is not None and route_handler is not None:
+        try:
+            await context.unroute("**/*", route_handler)
+        except Exception:
+            LOG.exception("탐색 route 해제 실패")
+    if browser is not None:
+        try:
+            await browser.close()
+        except Exception:
+            LOG.exception("CDP 브라우저 연결 종료 실패")
+    try:
+        await playwright.stop()
+    except Exception:
+        LOG.exception("Playwright 드라이버 종료 실패")
 
 
 def _profile_for_mcp_session(mcp_session_id: str) -> str:
@@ -216,7 +259,7 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
                 if not request.is_navigation_request():
                     await route.continue_()
                     return
-                allowed, reason = safety.classify_url(request.url, allow_private=False)
+                allowed, reason = await classify_navigation_url(request.url)
                 if not allowed:
                     blocked_navigations.append((request.url, reason))
                     await route.abort()
@@ -224,32 +267,26 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
                 await route.continue_()
 
             route_handler = guard_navigation
+            # 이 route는 도구 호출 범위에서만 유지된다. 반환 뒤 setTimeout 탐색은 막지 못하며 Task 4b에서 세션 수명 가드로 전환한다.
             await context.route("**/*", route_handler)
             result = await operation(page)
             # 인간형 click은 탐색 완료를 기다리지 않을 수 있으므로, 라우트 abort 결과를 관측한다.
             await page.wait_for_timeout(250)
             if blocked_navigations:
-                url, reason = blocked_navigations[-1]
-                return _tool_error(f"차단된 대상 URL: {url} ({reason})")
+                return _blocked_navigation_error(blocked_navigations)
             return _tool_success(result)
         except PlaywrightTimeoutError as exc:
             if blocked_navigations:
-                url, reason = blocked_navigations[-1]
-                return _tool_error(f"차단된 대상 URL: {url} ({reason})")
+                return _blocked_navigation_error(blocked_navigations)
             return _tool_error(f"브라우저 작업 시간이 초과되었습니다: {_exception_text(exc)}")
         except ActionabilityError as exc:
             return _tool_error(f"브라우저 상호작용 실패(셀렉터 또는 페이지 상태 확인 필요): {_exception_text(exc)}")
         except PlaywrightError as exc:
             if blocked_navigations:
-                url, reason = blocked_navigations[-1]
-                return _tool_error(f"차단된 대상 URL: {url} ({reason})")
+                return _blocked_navigation_error(blocked_navigations)
             return _tool_error(f"브라우저 상호작용 실패(셀렉터 또는 페이지 상태 확인 필요): {_exception_text(exc)}")
         finally:
-            if context is not None and route_handler is not None:
-                await context.unroute("**/*", route_handler)
-            if browser is not None:
-                await browser.close()
-            await playwright.stop()
+            await cleanup_human_page(playwright, browser, context, route_handler)
 
     @asynccontextmanager
     async def lifespan(_: MCPServer):
