@@ -149,3 +149,65 @@ async def test_goto_blocks_private_targets():
             result = _call(client, owner, "cloak_goto", {"sid": "any", "url": url})
             assert result["isError"] is True
             assert "차단된 대상 URL" in result["content"][0]["text"]
+
+
+@pytest.mark.anyio
+async def test_click_cannot_pivot_to_private_target():
+    registry = SessionRegistry(cdp_url=CDP_URL, max_sessions=2, idle_timeout=60)
+    private_url = "http://127.0.0.1:9222/json/version"
+    with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
+        owner = _initialize(client)
+        sid = json.loads(_call(client, owner, "cloak_session_new", {})["content"][0]["text"])["sid"]
+        assert _call(client, owner, "cloak_goto", {"sid": sid, "url": EXAMPLE_URL}).get("isError") is not True
+        endpoint = (await registry.get(sid)).endpoint
+        playwright, browser = await _connect_or_skip(endpoint)
+        try:
+            page = browser.contexts[0].pages[-1]
+            await page.evaluate(
+                """url => { document.body.innerHTML = `<a id="pivot" href="${url}">pivot</a>`; }""",
+                private_url,
+            )
+            result = _call(client, owner, "cloak_click", {"sid": sid, "selector": "#pivot"})
+            assert result["isError"] is True
+            assert "차단된 대상 URL" in result["content"][0]["text"]
+            assert private_url not in page.url
+        finally:
+            await browser.close()
+            await playwright.stop()
+
+
+@pytest.mark.anyio
+async def test_goto_blocks_private_redirect():
+    registry = SessionRegistry(cdp_url=CDP_URL, max_sessions=2, idle_timeout=60)
+    private_url = "http://127.0.0.1:9222/json/version"
+    with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
+        owner = _initialize(client)
+        sid = json.loads(_call(client, owner, "cloak_session_new", {})["content"][0]["text"])["sid"]
+        assert _call(client, owner, "cloak_goto", {"sid": sid, "url": EXAMPLE_URL}).get("isError") is not True
+        endpoint = (await registry.get(sid)).endpoint
+        playwright, browser = await _connect_or_skip(endpoint)
+        try:
+            page = browser.contexts[0].pages[-1]
+            await page.evaluate(
+                """url => { document.body.innerHTML = '<button id="redirect">redirect</button>'; document.querySelector('#redirect').onclick = () => { location.href = url; }; }""",
+                private_url,
+            )
+            result = _call(client, owner, "cloak_click", {"sid": sid, "selector": "#redirect"})
+            assert result["isError"] is True, result
+            assert private_url not in page.url
+        finally:
+            await browser.close()
+            await playwright.stop()
+        assert "차단된 대상 URL" in result["content"][0]["text"]
+
+
+@pytest.mark.anyio
+async def test_click_missing_selector_returns_distinct_error():
+    registry = SessionRegistry(cdp_url=CDP_URL, max_sessions=2, idle_timeout=60)
+    with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
+        owner = _initialize(client)
+        sid = json.loads(_call(client, owner, "cloak_session_new", {})["content"][0]["text"])["sid"]
+        assert _call(client, owner, "cloak_goto", {"sid": sid, "url": EXAMPLE_URL}).get("isError") is not True
+        result = _call(client, owner, "cloak_click", {"sid": sid, "selector": "#does-not-exist"})
+    assert result["isError"] is True
+    assert "셀렉터 또는 페이지 상태 확인 필요" in result["content"][0]["text"]

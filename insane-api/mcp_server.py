@@ -11,6 +11,7 @@ import secrets
 import sys
 from collections import OrderedDict
 from contextlib import asynccontextmanager
+from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib import error as urllib_error
 from urllib import request as urllib_request
@@ -43,6 +44,11 @@ HOST = "127.0.0.1"
 PORT = int(os.environ.get("INSANE_MCP_PORT", "9224"))
 FETCH_URL = f"http://127.0.0.1:{int(os.environ.get('INSANE_API_PORT', '9223'))}/fetch"
 FETCH_TIMEOUT_SECONDS = 150
+NAVIGATION_TIMEOUT_MS = 30_000
+INTERACTION_TIMEOUT_MS = 15_000
+MAX_TYPE_TEXT_LENGTH = 8_192
+MAX_SCROLL_DELTA_Y = 10_000
+MAX_EXCEPTION_TEXT_LENGTH = 512
 _PROFILE_SECRET = secrets.token_bytes(32)
 # MCP 연결 종료 훅이 전송 계층에 없으므로 소유권 추적 메모리를 명시적으로 제한한다.
 MAX_MCP_SESSION_OWNERS = 256
@@ -105,6 +111,11 @@ def _tool_success(value: dict[str, Any]) -> CallToolResult:
     return CallToolResult(content=[TextContent(type="text", text=json.dumps(value, ensure_ascii=False))])
 
 
+def _exception_text(exc: BaseException) -> str:
+    """외부 예외 메시지가 MCP 응답을 과도하게 키우지 않도록 제한한다."""
+    return str(exc)[:MAX_EXCEPTION_TEXT_LENGTH]
+
+
 def _profile_for_mcp_session(mcp_session_id: str) -> str:
     """MCP 세션 식별자를 노출하지 않는 서버 전용 프로필 seed로 바꾼다."""
     digest = hmac.new(_PROFILE_SECRET, mcp_session_id.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -165,7 +176,7 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
     def owns_sid(mcp_session_id: str, sid: str) -> bool:
         return sid in session_sids.get(mcp_session_id, set()) or terminal_sid_owners.get(sid) == mcp_session_id
 
-    async def active_owned_session(sid: str, context: Context):
+    async def active_owned_session(sid: str, context: Context) -> tuple[Any | None, CallToolResult | None]:
         """소유권을 먼저 확인하고 조회로 유휴 회수를 미룬다."""
         mcp_session_id = _mcp_session_id(context)
         if not mcp_session_id or not owns_sid(mcp_session_id, sid):
@@ -175,18 +186,24 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
         except SessionNotFoundError as exc:
             discard_owned_sid(mcp_session_id, sid)
             remember_terminal_sid(mcp_session_id, sid)
-            return None, _tool_error(f"브라우저 세션이 만료되었거나 존재하지 않습니다: {exc}")
+            return None, _tool_error(f"브라우저 세션이 만료되었거나 존재하지 않습니다: {_exception_text(exc)}")
 
-    async def with_human_page(session, operation):
+    async def with_human_page(
+        session: Any,
+        operation: Callable[[Any], Awaitable[dict[str, Any]]],
+    ) -> CallToolResult:
         """세션의 fingerprint CDP에 다시 붙여 기본 인간형 패치를 적용한다."""
         try:
             from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError, async_playwright
-            from cloakbrowser.human import HumanConfig, patch_browser_async
+            from cloakbrowser.human import ActionabilityError, HumanConfig, patch_browser_async
         except ImportError as exc:  # pragma: no cover - 이미지 런타임 의존성
-            return _tool_error(f"인간형 브라우저 런타임을 불러올 수 없습니다: {exc}")
+            return _tool_error(f"인간형 브라우저 런타임을 불러올 수 없습니다: {_exception_text(exc)}")
 
         playwright = await async_playwright().start()
         browser = None
+        context = None
+        route_handler = None
+        blocked_navigations: list[tuple[str, str]] = []
         try:
             browser = await playwright.chromium.connect_over_cdp(
                 _cloak_endpoint(session.endpoint.split("?", 1)[0], session.profile_dir)
@@ -194,12 +211,42 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
             patch_browser_async(browser, HumanConfig())
             context = browser.contexts[0] if browser.contexts else await browser.new_context()
             page = context.pages[-1] if context.pages else await context.new_page()
-            return _tool_success(await operation(page))
+            async def guard_navigation(route: Any) -> None:
+                request = route.request
+                if not request.is_navigation_request():
+                    await route.continue_()
+                    return
+                allowed, reason = safety.classify_url(request.url, allow_private=False)
+                if not allowed:
+                    blocked_navigations.append((request.url, reason))
+                    await route.abort()
+                    return
+                await route.continue_()
+
+            route_handler = guard_navigation
+            await context.route("**/*", route_handler)
+            result = await operation(page)
+            # 인간형 click은 탐색 완료를 기다리지 않을 수 있으므로, 라우트 abort 결과를 관측한다.
+            await page.wait_for_timeout(250)
+            if blocked_navigations:
+                url, reason = blocked_navigations[-1]
+                return _tool_error(f"차단된 대상 URL: {url} ({reason})")
+            return _tool_success(result)
         except PlaywrightTimeoutError as exc:
-            return _tool_error(f"브라우저 작업 시간이 초과되었습니다: {exc}")
+            if blocked_navigations:
+                url, reason = blocked_navigations[-1]
+                return _tool_error(f"차단된 대상 URL: {url} ({reason})")
+            return _tool_error(f"브라우저 작업 시간이 초과되었습니다: {_exception_text(exc)}")
+        except ActionabilityError as exc:
+            return _tool_error(f"브라우저 상호작용 실패(셀렉터 또는 페이지 상태 확인 필요): {_exception_text(exc)}")
         except PlaywrightError as exc:
-            return _tool_error(f"브라우저 상호작용 실패(셀렉터 또는 페이지 상태 확인 필요): {exc}")
+            if blocked_navigations:
+                url, reason = blocked_navigations[-1]
+                return _tool_error(f"차단된 대상 URL: {url} ({reason})")
+            return _tool_error(f"브라우저 상호작용 실패(셀렉터 또는 페이지 상태 확인 필요): {_exception_text(exc)}")
         finally:
+            if context is not None and route_handler is not None:
+                await context.unroute("**/*", route_handler)
             if browser is not None:
                 await browser.close()
             await playwright.stop()
@@ -249,7 +296,7 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
         try:
             payload = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            return _tool_error(f"9223 프록시 응답 JSON이 유효하지 않습니다: {exc}")
+            return _tool_error(f"9223 프록시 응답 JSON이 유효하지 않습니다: {_exception_text(exc)}")
         return _tool_success(payload) if isinstance(payload, dict) else _tool_error("9223 프록시 응답이 객체가 아닙니다")
 
     @server.tool(name="cloak_session_new", description=NEW_SESSION_DESCRIPTION)
@@ -264,9 +311,9 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
         try:
             created = await registry.create(_profile_for_mcp_session(mcp_session_id))
         except MaxSessionsExceededError as exc:
-            return _tool_error(f"브라우저 세션 상한 초과: {exc}")
+            return _tool_error(f"브라우저 세션 상한 초과: {_exception_text(exc)}")
         except (InvalidSessionConfigurationError, SessionRegistryError) as exc:
-            return _tool_error(f"브라우저 세션 생성 실패: {exc}")
+            return _tool_error(f"브라우저 세션 생성 실패: {_exception_text(exc)}")
         session_sids.setdefault(mcp_session_id, set()).add(created.sid)
         return _tool_success({"sid": created.sid, "status": "created"})
 
@@ -280,7 +327,7 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
         except Exception as exc:
             metrics["close_failures_total"] += 1
             LOG.exception("브라우저 세션 종료 실패")
-            return _tool_error(f"브라우저 세션 종료 실패: {type(exc).__name__}: {exc}")
+            return _tool_error(f"브라우저 세션 종료 실패: {type(exc).__name__}: {_exception_text(exc)}")
         remember_terminal_sid(mcp_session_id, sid)
         discard_owned_sid(mcp_session_id, sid)
         return _tool_success({"sid": sid, "status": result.value})
@@ -314,7 +361,7 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
             return failure
 
         async def navigate(page):
-            response = await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+            response = await page.goto(url, wait_until="domcontentloaded", timeout=NAVIGATION_TIMEOUT_MS)
             return {"sid": sid, "url": page.url, "status": response.status if response else None}
 
         return await with_human_page(session, navigate)
@@ -328,8 +375,8 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
             return _tool_error("selector는 비어 있지 않은 CSS 문자열이어야 합니다")
 
         async def click(page):
-            await page.click(selector, timeout=15_000)
-            return {"sid": sid, "selector": selector, "status": "clicked"}
+            await page.click(selector, timeout=INTERACTION_TIMEOUT_MS)
+            return {"sid": sid, "selector": selector, "status": "clicked", "url": page.url}
 
         return await with_human_page(session, click)
 
@@ -340,10 +387,12 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
             return failure
         if not isinstance(selector, str) or not selector.strip() or not isinstance(text, str):
             return _tool_error("selector와 text는 유효한 문자열이어야 합니다")
+        if len(text) > MAX_TYPE_TEXT_LENGTH:
+            return _tool_error(f"text는 {MAX_TYPE_TEXT_LENGTH}자 이하여야 합니다")
 
         async def type_text(page):
-            await page.type(selector, text, timeout=15_000)
-            return {"sid": sid, "selector": selector, "characters": len(text), "status": "typed"}
+            await page.type(selector, text, timeout=INTERACTION_TIMEOUT_MS)
+            return {"sid": sid, "selector": selector, "characters": len(text), "status": "typed", "url": page.url}
 
         return await with_human_page(session, type_text)
 
@@ -352,12 +401,12 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
         session, failure = await active_owned_session(sid, context)
         if failure:
             return failure
-        if isinstance(delta_y, bool) or not isinstance(delta_y, (int, float)) or not -10_000 <= delta_y <= 10_000:
-            return _tool_error("delta_y는 -10000~10000 범위의 숫자여야 합니다")
+        if isinstance(delta_y, bool) or not isinstance(delta_y, (int, float)) or not -MAX_SCROLL_DELTA_Y <= delta_y <= MAX_SCROLL_DELTA_Y:
+            return _tool_error(f"delta_y는 -{MAX_SCROLL_DELTA_Y}~{MAX_SCROLL_DELTA_Y} 범위의 숫자여야 합니다")
 
         async def scroll(page):
             await page.mouse.wheel(0, delta_y)
-            return {"sid": sid, "delta_y": delta_y, "status": "scrolled"}
+            return {"sid": sid, "delta_y": delta_y, "status": "scrolled", "url": page.url}
 
         return await with_human_page(session, scroll)
 
