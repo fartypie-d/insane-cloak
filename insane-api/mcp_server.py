@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
@@ -10,6 +11,8 @@ import logging
 import os
 import secrets
 import sys
+import time
+import uuid
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from collections.abc import Awaitable, Callable
@@ -49,6 +52,10 @@ INTERACTION_TIMEOUT_MS = 15_000
 MAX_TYPE_TEXT_LENGTH = 8_192
 MAX_SCROLL_DELTA_Y = 10_000
 MAX_EXCEPTION_TEXT_LENGTH = 512
+SCREENSHOT_DIRECTORY = "/tmp/insane_mcp_screenshots"
+MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
+MAX_SCREENSHOT_FILES = 32
+MAX_SCREENSHOT_TOTAL_BYTES = 128 * 1024 * 1024
 # DNS 해석은 libc 재시도에 따라 장시간 멈출 수 있으므로 가드의 판정 대기 시간을 제한한다.
 NAVIGATION_CLASSIFY_TIMEOUT_SECONDS = 2.0
 MAX_BLOCKED_NAVIGATIONS_REPORTED = 16
@@ -119,6 +126,16 @@ SCROLL_DESCRIPTION = (
     "소유한 sid의 현재 페이지를 인간형 마우스 휠로 스크롤한다. CSS selector나 snapshot uid가 필요한 요소 조작, "
     "다른 MCP 세션의 조작에는 사용하지 말 것; 한 흐름에는 한 MCP를 권장한다."
 )
+TEXT_DESCRIPTION = (
+    "현재 세션에서 이미 연 페이지 또는 CSS selector 범위의 보이는 텍스트를 읽는다. 페이지를 이미 "
+    "세션에서 열어둔 경우에만 사용하고, 단순히 URL 내용만 필요하면 cloak_fetch가 더 싸고 안전하다. "
+    "chrome-devtools-mcp snapshot uid를 selector로 전달하거나 다른 MCP 세션을 읽으려 할 때는 사용하지 말 것."
+)
+SHOT_DESCRIPTION = (
+    "현재 세션 페이지의 스크린샷을 기본적으로 컨테이너 내부의 제한된 임시 경로로 저장해 돌려준다. "
+    "이미지를 모델 입력에 꼭 넣어야 할 때만 format=inline을 명시하고, 단순 URL 수집에는 cloak_fetch를 "
+    "사용할 것. chrome-devtools-mcp snapshot uid, 임의 파일 경로, 다른 MCP 세션에는 사용하지 말 것."
+)
 
 
 def transport_security_settings() -> TransportSecuritySettings:
@@ -146,6 +163,46 @@ def _tool_success(value: dict[str, Any]) -> CallToolResult:
 def _exception_text(exc: BaseException) -> str:
     """외부 예외 메시지가 MCP 응답을 과도하게 키우지 않도록 제한한다."""
     return str(exc)[:MAX_EXCEPTION_TEXT_LENGTH]
+
+
+def _cleanup_screenshots(reserved_bytes: int = 0) -> None:
+    """고정 임시 디렉터리의 오래된 캡처를 파일·총용량 상한 안으로 정리한다."""
+    os.makedirs(SCREENSHOT_DIRECTORY, mode=0o700, exist_ok=True)
+    entries = []
+    with os.scandir(SCREENSHOT_DIRECTORY) as directory:
+        for entry in directory:
+            if not entry.is_file(follow_symlinks=False) or not entry.name.endswith(".png"):
+                continue
+            stat = entry.stat(follow_symlinks=False)
+            entries.append((stat.st_mtime, stat.st_size, entry.path))
+    entries.sort()
+    total_bytes = sum(size for _, size, _ in entries)
+    while (
+        len(entries) >= MAX_SCREENSHOT_FILES
+        or total_bytes + reserved_bytes > MAX_SCREENSHOT_TOTAL_BYTES
+    ):
+        _, size, path = entries.pop(0)
+        os.unlink(path)
+        total_bytes -= size
+
+
+def _store_screenshot(image: bytes) -> str:
+    """생성한 PNG만 무작위 이름으로 저장하고, 호출자가 경로를 지정하지 못하게 한다."""
+    if len(image) > MAX_SCREENSHOT_BYTES:
+        raise ValueError(f"스크린샷 크기가 {MAX_SCREENSHOT_BYTES}바이트 상한을 초과했습니다")
+    _cleanup_screenshots(len(image))
+    path = os.path.join(SCREENSHOT_DIRECTORY, f"{time.time_ns()}-{uuid.uuid4().hex}.png")
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as file:
+            file.write(image)
+    except BaseException:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        raise
+    return path
 
 
 async def classify_navigation_url(url: str) -> tuple[bool, str]:
@@ -548,6 +605,40 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
             return {"sid": sid, "delta_y": delta_y, "status": "scrolled", "url": page.url}
 
         return await with_human_page(session, scroll)
+
+    @server.tool(name="cloak_text", description=TEXT_DESCRIPTION)
+    async def cloak_text(sid: str, context: Context, selector: str | None = None) -> CallToolResult:
+        session, failure = await active_owned_session(sid, context)
+        if failure:
+            return failure
+        if selector is not None and (not isinstance(selector, str) or not selector.strip()):
+            return _tool_error("selector는 비어 있지 않은 CSS 문자열이어야 합니다")
+
+        async def extract_text(page):
+            target = page.locator(selector) if selector else page.locator("body")
+            if await target.count() == 0:
+                raise ValueError("요청한 selector와 일치하는 요소가 없습니다")
+            return {"sid": sid, "selector": selector, "text": await target.first.inner_text()}
+
+        return await with_human_page(session, extract_text)
+
+    @server.tool(name="cloak_shot", description=SHOT_DESCRIPTION)
+    async def cloak_shot(sid: str, context: Context, format: str = "path") -> CallToolResult:
+        session, failure = await active_owned_session(sid, context)
+        if failure:
+            return failure
+        if format not in {"path", "inline"}:
+            return _tool_error("format은 path 또는 inline이어야 합니다")
+
+        async def capture(page):
+            image = await page.screenshot(type="png")
+            if len(image) > MAX_SCREENSHOT_BYTES:
+                raise ValueError(f"스크린샷 크기가 {MAX_SCREENSHOT_BYTES}바이트 상한을 초과했습니다")
+            if format == "inline":
+                return {"sid": sid, "format": "inline", "media_type": "image/png", "data": base64.b64encode(image).decode("ascii")}
+            return {"sid": sid, "format": "path", "path": _store_screenshot(image), "media_type": "image/png"}
+
+        return await with_human_page(session, capture)
 
     return server
 
