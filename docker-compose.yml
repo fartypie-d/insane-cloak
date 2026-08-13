@@ -1,8 +1,9 @@
 # 공용 스텔스 브라우저 + 우회 fetch 서비스 — 단일 컨테이너.
 #
-# 한 컨테이너가 두 포트를 서빙한다:
+# 한 컨테이너가 세 포트를 서빙한다:
 #   127.0.0.1:9222  raw CDP (CloakBrowser 스텔스 Chromium, 헤디드 — 컨테이너 자체 Xvfb)
 #   127.0.0.1:9223  insane-search 우회 엔진 HTTP API
+#   127.0.0.1:9224  로컬 MCP HTTP 전송
 #
 # 이 컨테이너는 오케스트레이션 워크플로우와 독립적으로 쓸 수 있다 — 키트 install.sh 없이
 # 여기서 바로 `docker compose up -d` 만 하면 된다. 헤드리스 개발 서버에서 브라우저를
@@ -14,7 +15,7 @@
 #   CDP 는 인증이 없는 프로토콜이다. 9222 에 닿을 수 있는 사람은 로컬 파일을 읽고,
 #   임의 JS 를 실행하고, 이 호스트를 경유해 요청을 보낼 수 있다. 그래서 두 포트 모두
 #   127.0.0.1 에 고정한다. 0.0.0.0 으로 공개하거나 tailnet·터널 뒤에 두면 공용 개발
-#   서버가 원격 코드 실행 대상이 된다.
+#   서버가 원격 코드 실행 대상이 된다. MCP도 무인증이므로 같은 제한을 적용한다.
 #
 # Usage:  cd containers/browser && docker compose up -d
 # Verify: curl -s http://127.0.0.1:9222/json/version
@@ -30,6 +31,7 @@ services:
     ports:
       - "127.0.0.1:9222:9222"          # SECURITY: localhost 전용. 위 참조.
       - "127.0.0.1:9223:9223"          # SECURITY: localhost 전용. 위 참조.
+      - "127.0.0.1:9224:9224"          # SECURITY: localhost 전용. 위 참조.
     networks:
       default:
         aliases:
@@ -59,12 +61,13 @@ services:
     init: true
     restart: unless-stopped
     healthcheck:
-      # 두 역할을 모두 확인한다 — 한쪽만 살아있는 상태를 healthy 로 보고하지 않도록.
+      # 세 역할을 모두 확인한다 — 한쪽만 살아있는 상태를 healthy 로 보고하지 않도록.
       test:
         - CMD
         - python3
         - -c
-        - "import urllib.request as u;u.urlopen('http://127.0.0.1:9222/json/version',timeout=5);u.urlopen('http://127.0.0.1:9223/health',timeout=5)"
+        # MCP :9224는 HTTP GET 헬스 엔드포인트가 없어 TCP 연결을 확인한다.
+        - "import socket,urllib.request as u;u.urlopen('http://127.0.0.1:9222/json/version',timeout=5);u.urlopen('http://127.0.0.1:9223/health',timeout=5);socket.create_connection(('127.0.0.1',9224),timeout=5).close()"
       interval: 30s
       timeout: 10s
       # 최초 기동은 Chromium 다운로드가 있어 오래 걸린다.

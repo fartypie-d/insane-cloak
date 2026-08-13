@@ -22,7 +22,7 @@ from cdp_test_support import guarded_registry
 
 CDP_URL = os.environ.get("PHASE2_CDP_URL", "http://127.0.0.1:19222")
 EXAMPLE_URL = "https://example.com/"
-TCP_PROBE_URL = os.environ.get("TCP_PROBE_URL", "http://127.0.0.1:19224")
+TCP_PROBE_URL = os.environ.get("TCP_PROBE_URL", "http://127.0.0.1:19227")
 
 
 @pytest.fixture
