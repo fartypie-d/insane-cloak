@@ -50,6 +50,7 @@ FETCH_TIMEOUT_SECONDS = 150
 NAVIGATION_TIMEOUT_MS = 30_000
 INTERACTION_TIMEOUT_MS = 15_000
 MAX_TYPE_TEXT_LENGTH = 8_192
+MAX_TEXT_LENGTH = 16_384
 MAX_SCROLL_DELTA_Y = 10_000
 MAX_EXCEPTION_TEXT_LENGTH = 512
 SCREENSHOT_DIRECTORY = "/tmp/insane_mcp_screenshots"
@@ -165,12 +166,35 @@ def _exception_text(exc: BaseException) -> str:
     return str(exc)[:MAX_EXCEPTION_TEXT_LENGTH]
 
 
-def _cleanup_screenshots(reserved_bytes: int = 0) -> None:
-    """고정 임시 디렉터리의 오래된 캡처를 파일·총용량 상한 안으로 정리한다."""
-    os.makedirs(SCREENSHOT_DIRECTORY, mode=0o700, exist_ok=True)
+def _screenshot_session_directory(sid: str) -> str:
+    """서버가 발급한 sid만 세션별 캡처 디렉터리 이름으로 사용한다."""
+    if not sid or sid != os.path.basename(sid) or any(character not in "0123456789abcdef-" for character in sid):
+        raise ValueError("유효하지 않은 스크린샷 세션 식별자입니다")
+    return os.path.join(SCREENSHOT_DIRECTORY, sid)
+
+
+def _ensure_secure_screenshot_directory(path: str) -> None:
+    """예측 가능한 임시 경로의 링크·느슨한 권한·소유자 불일치를 거부한다."""
+    try:
+        os.mkdir(path, mode=0o700)
+    except FileExistsError:
+        pass
+    metadata = os.lstat(path)
+    if os.path.islink(path):
+        raise RuntimeError(f"스크린샷 디렉터리는 심볼릭 링크일 수 없습니다: {path}")
+    if not os.path.isdir(path):
+        raise RuntimeError(f"스크린샷 경로는 디렉터리여야 합니다: {path}")
+    if metadata.st_uid != os.geteuid():
+        raise RuntimeError(f"스크린샷 디렉터리 소유자가 현재 프로세스와 다릅니다: {path}")
+    if metadata.st_mode & 0o777 != 0o700:
+        raise RuntimeError(f"스크린샷 디렉터리 권한은 0700이어야 합니다: {path}")
+
+
+def _cleanup_screenshots(directory: str, reserved_bytes: int = 0) -> None:
+    """한 MCP 세션의 오래된 캡처만 파일·총용량 상한 안으로 정리한다."""
     entries = []
-    with os.scandir(SCREENSHOT_DIRECTORY) as directory:
-        for entry in directory:
+    with os.scandir(directory) as scanned:
+        for entry in scanned:
             if not entry.is_file(follow_symlinks=False) or not entry.name.endswith(".png"):
                 continue
             stat = entry.stat(follow_symlinks=False)
@@ -182,16 +206,23 @@ def _cleanup_screenshots(reserved_bytes: int = 0) -> None:
         or total_bytes + reserved_bytes > MAX_SCREENSHOT_TOTAL_BYTES
     ):
         _, size, path = entries.pop(0)
-        os.unlink(path)
-        total_bytes -= size
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            LOG.info("스크린샷 정리 경합으로 이미 제거된 파일입니다: %s", path)
+        else:
+            total_bytes -= size
 
 
-def _store_screenshot(image: bytes) -> str:
+def _store_screenshot(image: bytes, sid: str) -> str:
     """생성한 PNG만 무작위 이름으로 저장하고, 호출자가 경로를 지정하지 못하게 한다."""
     if len(image) > MAX_SCREENSHOT_BYTES:
         raise ValueError(f"스크린샷 크기가 {MAX_SCREENSHOT_BYTES}바이트 상한을 초과했습니다")
-    _cleanup_screenshots(len(image))
-    path = os.path.join(SCREENSHOT_DIRECTORY, f"{time.time_ns()}-{uuid.uuid4().hex}.png")
+    _ensure_secure_screenshot_directory(SCREENSHOT_DIRECTORY)
+    directory = _screenshot_session_directory(sid)
+    _ensure_secure_screenshot_directory(directory)
+    _cleanup_screenshots(directory, len(image))
+    path = os.path.join(directory, f"{time.time_ns()}-{uuid.uuid4().hex}.png")
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(descriptor, "wb") as file:
@@ -203,6 +234,21 @@ def _store_screenshot(image: bytes) -> str:
             pass
         raise
     return path
+
+
+def _remove_session_screenshots(sid: str) -> None:
+    """명시적으로 끝난 세션의 캡처만 제거한다."""
+    directory = _screenshot_session_directory(sid)
+    if not os.path.lexists(directory):
+        return
+    _ensure_secure_screenshot_directory(directory)
+    for entry in os.scandir(directory):
+        if entry.is_file(follow_symlinks=False):
+            try:
+                os.unlink(entry.path)
+            except FileNotFoundError:
+                LOG.info("세션 스크린샷 정리 경합으로 이미 제거된 파일입니다: %s", entry.path)
+    os.rmdir(directory)
 
 
 async def classify_navigation_url(url: str) -> tuple[bool, str]:
@@ -422,6 +468,9 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
                 return _tool_error(f"브라우저 작업 시간이 초과되었습니다: {_exception_text(exc)}")
             if isinstance(exc, ActionabilityError):
                 return _tool_error(f"브라우저 상호작용 실패(셀렉터 또는 페이지 상태 확인 필요): {_exception_text(exc)}")
+            if isinstance(exc, ValueError):
+                LOG.info("사용자 입력 또는 페이지 상태 오류: %s", _exception_text(exc))
+                return _tool_error(f"브라우저 작업 입력 오류: {_exception_text(exc)}")
             if isinstance(exc, SessionRegistryError):
                 return _tool_error(f"세션 탐색 가드 오류: {_exception_text(exc)}")
             LOG.exception("세션 인간형 페이지 작업 실패")
@@ -524,6 +573,10 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
             metrics["close_failures_total"] += 1
             LOG.exception("브라우저 세션 종료 실패")
             return _tool_error(f"브라우저 세션 종료 실패: {type(exc).__name__}: {_exception_text(exc)}")
+        try:
+            _remove_session_screenshots(sid)
+        except OSError as exc:
+            LOG.warning("종료한 세션의 스크린샷 정리 실패: %s", _exception_text(exc))
         remember_terminal_sid(mcp_session_id, sid)
         discard_owned_sid(mcp_session_id, sid)
         return _tool_success({"sid": sid, "status": result.value})
@@ -616,9 +669,21 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
 
         async def extract_text(page):
             target = page.locator(selector) if selector else page.locator("body")
+            # Locator.count()는 Playwright API상 timeout 인자를 지원하지 않는다. 동일한
+            # 존재 확인을 timeout 지원 wait_for로 먼저 제한한 뒤 즉시 count를 확인한다.
+            from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
+            try:
+                await target.first.wait_for(state="attached", timeout=INTERACTION_TIMEOUT_MS)
+            except PlaywrightTimeoutError:
+                raise ValueError("요청한 selector와 일치하는 요소가 없습니다")
             if await target.count() == 0:
                 raise ValueError("요청한 selector와 일치하는 요소가 없습니다")
-            return {"sid": sid, "selector": selector, "text": await target.first.inner_text()}
+            text = await target.first.inner_text(timeout=INTERACTION_TIMEOUT_MS)
+            if len(text) > MAX_TEXT_LENGTH:
+                omitted = len(text) - MAX_TEXT_LENGTH
+                text = f"{text[:MAX_TEXT_LENGTH]}… ({omitted}자 생략)"
+            return {"sid": sid, "selector": selector, "text": text}
 
         return await with_human_page(session, extract_text)
 
@@ -631,12 +696,12 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
             return _tool_error("format은 path 또는 inline이어야 합니다")
 
         async def capture(page):
-            image = await page.screenshot(type="png")
+            image = await page.screenshot(type="png", timeout=INTERACTION_TIMEOUT_MS)
             if len(image) > MAX_SCREENSHOT_BYTES:
                 raise ValueError(f"스크린샷 크기가 {MAX_SCREENSHOT_BYTES}바이트 상한을 초과했습니다")
             if format == "inline":
                 return {"sid": sid, "format": "inline", "media_type": "image/png", "data": base64.b64encode(image).decode("ascii")}
-            return {"sid": sid, "format": "path", "path": _store_screenshot(image), "media_type": "image/png"}
+            return {"sid": sid, "format": "path", "path": _store_screenshot(image, sid), "media_type": "image/png"}
 
         return await with_human_page(session, capture)
 
