@@ -27,12 +27,7 @@ def _app():
 
 def _app_with_registry(registry):
     """실제 HTTP 전송 경로에서 CDP 없이 세션 도구를 검증한다."""
-    return mcp_server.create_server(registry).streamable_http_app(
-        host=mcp_server.HOST,
-        streamable_http_path="/mcp",
-        json_response=True,
-        transport_security=mcp_server.transport_security_settings(),
-    )
+    return mcp_server.build_app(registry)
 
 
 def _base_url() -> str:
@@ -171,22 +166,22 @@ async def test_run_enables_loopback_transport_security(monkeypatch: pytest.Monke
     """실제 기동 경로도 Origin/DNS 리바인딩 가드를 명시적으로 전달한다."""
     received = {}
 
-    class FakeServer:
-        async def run_streamable_http_async(self, **kwargs) -> None:
-            received.update(kwargs)
+    class FakeUvicornServer:
+        def __init__(self, config) -> None:
+            received["config"] = config
 
-    monkeypatch.setattr(mcp_server, "create_server", lambda: FakeServer())
+        async def serve(self) -> None:
+            return None
+
+    monkeypatch.setattr(mcp_server.uvicorn, "Server", FakeUvicornServer)
 
     await mcp_server.run()
 
     # 바인딩 값 자체는 test_binding_host_follows_container_convention가 검증한다.
     # 여기서는 run()이 계산한 값을 SDK 기동 인자로 배선하는지만 확인한다.
-    assert received["host"] == mcp_server.binding_host()
-    assert received["port"] == mcp_server.PORT
-    assert "transport_security" in received
-    security = received["transport_security"]
-    assert security is not None
-    assert security.enable_dns_rebinding_protection is True
+    assert received["config"].host == mcp_server.binding_host()
+    assert received["config"].port == mcp_server.PORT
+    assert received["config"].app.state.transport_manager.security_settings.enable_dns_rebinding_protection is True
 
 
 @pytest.mark.anyio

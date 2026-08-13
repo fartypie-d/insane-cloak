@@ -31,12 +31,7 @@ def anyio_backend() -> str:
 
 
 def _app(registry):
-    return mcp_server.create_server(registry).streamable_http_app(
-        host=mcp_server.HOST,
-        streamable_http_path="/mcp",
-        json_response=True,
-        transport_security=mcp_server.transport_security_settings(),
-    )
+    return mcp_server.build_app(registry)
 
 
 def _initialize(client: TestClient) -> str:

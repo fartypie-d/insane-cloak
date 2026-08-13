@@ -24,8 +24,14 @@ from urllib.parse import urlsplit
 import cdp_bridge
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
-from mcp.server.transport_security import TransportSecuritySettings
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings
 from mcp.types import CallToolResult, TextContent
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse
+from starlette.routing import Route
+import uvicorn
 
 from session import (
     InvalidSessionConfigurationError,
@@ -34,6 +40,8 @@ from session import (
     SessionNotFoundError,
     SessionRegistry,
     SessionRegistryError,
+    _environment_positive_number,
+    _positive_number,
 )
 
 
@@ -65,6 +73,8 @@ _PROFILE_SECRET = secrets.token_bytes(32)
 MAX_MCP_SESSION_OWNERS = 256
 MAX_SESSION_SIDS_PER_OWNER = 64
 MAX_TERMINAL_SID_OWNERS = MAX_MCP_SESSION_OWNERS * MAX_SESSION_SIDS_PER_OWNER
+DEFAULT_TRANSPORT_MAX_SESSIONS = 128
+DEFAULT_TRANSPORT_IDLE_TIMEOUT = 900.0
 
 
 def in_container() -> bool:
@@ -708,24 +718,80 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
     return server
 
 
-def build_app():
-    """실제 기동과 동일한 보안 설정으로 MCP ASGI 앱을 만든다."""
-    return create_server().streamable_http_app(
-        host=binding_host(),
-        streamable_http_path="/mcp",
-        json_response=True,
-        transport_security=transport_security_settings(),
+def _transport_max_sessions() -> int:
+    """전송 세션 상한은 양의 정수만 허용한다."""
+    value = _environment_positive_number("INSANE_MCP_TRANSPORT_MAX_SESSIONS", DEFAULT_TRANSPORT_MAX_SESSIONS)
+    if int(value) != value:
+        raise InvalidSessionConfigurationError("INSANE_MCP_TRANSPORT_MAX_SESSIONS는 양의 정수여야 합니다")
+    return int(value)
+
+
+def _transport_idle_timeout() -> float:
+    """전송 세션은 cloakserve보다 먼저 회수되어야 한다."""
+    timeout = _positive_number(
+        str(_environment_positive_number("INSANE_MCP_TRANSPORT_IDLE", DEFAULT_TRANSPORT_IDLE_TIMEOUT)),
+        "INSANE_MCP_TRANSPORT_IDLE",
     )
+    if timeout >= 1800:
+        raise InvalidSessionConfigurationError(
+            "INSANE_MCP_TRANSPORT_IDLE은 CLOAKSERVE_IDLE_TIMEOUT(1800)보다 짧아야 합니다"
+        )
+    return timeout
+
+
+def build_app(registry: SessionRegistry | None = None) -> Starlette:
+    """보안 사전검증·상한·유휴 회수를 갖춘 MCP ASGI 앱을 만든다."""
+    server = create_server(registry)
+    settings = transport_security_settings()
+    manager = StreamableHTTPSessionManager(
+        app=server._lowlevel_server,
+        json_response=True,
+        stateless=False,
+        security_settings=settings,
+        session_idle_timeout=_transport_idle_timeout(),
+    )
+    try:
+        instances = manager._server_instances
+    except AttributeError as error:
+        raise RuntimeError("MCP 전송 매니저에 _server_instances가 없습니다") from error
+    if not isinstance(instances, dict):
+        raise RuntimeError("MCP 전송 매니저의 _server_instances가 사전이 아닙니다")
+
+    security = TransportSecurityMiddleware(settings)
+    max_sessions = _transport_max_sessions()
+
+    class TransportEndpoint:
+        """매니저에 위임하기 전에 전송 보안과 신규 세션 상한을 적용한다."""
+
+        async def __call__(self, scope, receive, send) -> None:
+            request = Request(scope)
+            rejected = await security.validate_request(request, is_post=scope["method"] == "POST")
+            if rejected is not None:
+                await rejected(scope, receive, send)
+                return
+            session_id = request.headers.get("mcp-session-id")
+            if session_id not in manager._server_instances and len(manager._server_instances) >= max_sessions:
+                response = PlainTextResponse(
+                    "MCP 전송 세션 상한에 도달했습니다. 잠시 뒤 다시 시도하세요.",
+                    status_code=503,
+                    headers={"Retry-After": "1"},
+                )
+                await response(scope, receive, send)
+                return
+            await manager.handle_request(scope, receive, send)
+
+    app = Starlette(
+        routes=[Route("/mcp", endpoint=TransportEndpoint())],
+        lifespan=lambda app: manager.run(),
+    )
+    app.state.transport_manager = manager
+    return app
 
 
 async def run() -> None:
     """컨테이너에서는 포트 매핑용 전체 인터페이스에 MCP HTTP 전송을 기동한다."""
-    await create_server().run_streamable_http_async(
-        host=binding_host(),
-        port=PORT,
-        streamable_http_path="/mcp",
-        transport_security=transport_security_settings(),
-    )
+    config = uvicorn.Config(build_app(), host=binding_host(), port=PORT)
+    await uvicorn.Server(config).serve()
 
 
 def main() -> int:
