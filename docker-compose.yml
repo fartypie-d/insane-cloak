@@ -66,8 +66,10 @@ services:
         - CMD
         - python3
         - -c
-        # MCP :9224는 세션 없는 POST의 4xx도 유효한 HTTP 응답으로 간주한다.
-        - "import urllib.request as u;p=type('P',(u.HTTPErrorProcessor,),{'http_response':lambda s,r,x:x,'https_response':lambda s,r,x:x})();u.urlopen('http://127.0.0.1:9222/json/version',timeout=5);u.urlopen('http://127.0.0.1:9223/health',timeout=5);u.build_opener(p).open(u.Request('http://127.0.0.1:9224/mcp',data=b'{}',headers={'Content-Type':'application/json','Accept':'application/json, text/event-stream'}),timeout=5)"
+        # MCP :9224는 TCP 리스닝만 확인한다. 세션 헤더 없는 /mcp HTTP 요청은 MCP SDK가
+        # 상태 코드와 무관하게 세션을 만들어 장기 헬스체크에서 누적시킨다. 부팅 시의
+        # 유계 HTTP 준비 확인은 start-both.sh에만 둔다.
+        - "import socket,urllib.request as u;u.urlopen('http://127.0.0.1:9222/json/version',timeout=5);u.urlopen('http://127.0.0.1:9223/health',timeout=5);s=socket.create_connection(('127.0.0.1',9224),timeout=5);s.close()"
       interval: 30s
       timeout: 10s
       # 최초 기동은 Chromium 다운로드가 있어 오래 걸린다.

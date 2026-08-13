@@ -19,10 +19,10 @@ READY_TIMEOUT="${CLOAKSERVE_READY_TIMEOUT:-300}"
 
 log() { printf '%s [start-both] %s\n' "$(date -u '+%H:%M:%S')" "$*" >&2; }
 
-# 유효한 HTTP 응답이면 상태 코드와 무관하게 준비된 것으로 본다. MCP의 세션 없는 POST는
-# 정상적으로 4xx를 반환할 수 있다.
+# HTTP 응답을 받으면 상태 코드와 무관하게 준비된 것으로 본다. MCP의 세션 없는 POST는
+# 상태 코드와 무관하게 응답할 수 있다.
 mcp_ready() {
-  python3 -c "import urllib.request as u;p=type('P',(u.HTTPErrorProcessor,),{'http_response':lambda s,r,x:x,'https_response':lambda s,r,x:x})();u.build_opener(p).open(u.Request('http://127.0.0.1:${MCP_PORT}/mcp',data=b'{}',headers={'Content-Type':'application/json','Accept':'application/json, text/event-stream'}),timeout=1)" 2>/dev/null
+  python3 -c "import urllib.request as u;p=type('P',(u.HTTPErrorProcessor,),{'http_response':lambda s,r,x:x,'https_response':lambda s,r,x:x})();u.build_opener(p).open(u.Request('http://127.0.0.1:${MCP_PORT}/mcp',data=b'{}',headers={'Content-Type':'application/json','Accept':'application/json, text/event-stream'}),timeout=1)" 2>"$MCP_READY_STDERR"
 }
 
 terminate() {
@@ -86,6 +86,8 @@ log "insane-api 기동 (:$API_PORT)"
 
 python3 /srv/mcp_server.py &
 MCP_PID=$!
+MCP_READY_STDERR=/tmp/mcp-ready.stderr
+: > "$MCP_READY_STDERR"
 for _ in $(seq 1 "$READY_TIMEOUT"); do
   if mcp_ready; then
     log "MCP 준비 완료 (127.0.0.1:$MCP_PORT)"
@@ -100,6 +102,10 @@ for _ in $(seq 1 "$READY_TIMEOUT"); do
 done
 if ! mcp_ready; then
   log "MCP 준비 시간 초과 — 컨테이너를 내린다"
+  if [[ -s "$MCP_READY_STDERR" ]]; then
+    log "MCP 준비 확인의 마지막 오류:"
+    cat "$MCP_READY_STDERR" >&2
+  fi
   kill "$MCP_PID" 2>/dev/null
   wait "$MCP_PID"
   exit $?

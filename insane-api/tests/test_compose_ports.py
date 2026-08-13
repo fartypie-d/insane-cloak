@@ -11,7 +11,7 @@ import pytest
 import yaml
 
 
-REPOSITORY_ROOT = Path(os.environ.get("REPO_ROOT", "/repo"))
+REPOSITORY_ROOT = Path(os.environ.get("REPO_ROOT") or Path(__file__).resolve().parents[2])
 COMPOSE_PATH = REPOSITORY_ROOT / "docker-compose.yml"
 START_BOTH_PATH = REPOSITORY_ROOT / "insane-api" / "start-both.sh"
 
@@ -58,29 +58,30 @@ def test_start_both_supervises_mcp() -> None:
 
 
 def test_healthcheck_covers_9224() -> None:
-    """MCP는 /mcp의 HTTP 응답까지 확인해야 준비 상태다."""
+    """MCP 헬스체크는 세션을 만들지 않는 TCP 리스닝만 확인한다."""
     healthcheck = _compose()["services"]["chrome-cdp"]["healthcheck"]["test"]
     command = " ".join(map(str, healthcheck))
-    assert "urllib.request" in command
-    assert "/mcp" in command
+    assert "socket.create_connection" in command
+    assert "('127.0.0.1',9224)" in command
+    assert "/mcp" not in command
     assert "9224" in command
     assert "\\ntry" not in command
 
 
-def test_mcp_ready_command_accepts_http_4xx_but_rejects_missing_listener() -> None:
-    """실제 준비 확인 명령은 4xx 응답을 성공으로, 연결 실패를 실패로 구분한다."""
+def test_mcp_ready_command_accepts_any_http_response_but_rejects_missing_listener() -> None:
+    """실제 준비 확인 명령은 상태 코드와 무관한 HTTP 응답을 성공으로 구분한다."""
     source = _start_both_source()
     command = _mcp_ready_command(source)
 
-    class FourHundredHandler(BaseHTTPRequestHandler):
+    class FiveHundredHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802
-            self.send_response(400)
+            self.send_response(500)
             self.end_headers()
 
         def log_message(self, format: str, *args: object) -> None:
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), FourHundredHandler)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FiveHundredHandler)
     thread = Thread(target=server.serve_forever)
     thread.start()
     try:
