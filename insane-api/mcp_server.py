@@ -31,6 +31,7 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
+from starlette.types import Receive, Scope, Send
 import uvicorn
 
 from session import (
@@ -41,7 +42,6 @@ from session import (
     SessionRegistry,
     SessionRegistryError,
     _environment_positive_number,
-    _positive_number,
 )
 
 
@@ -728,10 +728,7 @@ def _transport_max_sessions() -> int:
 
 def _transport_idle_timeout() -> float:
     """전송 세션은 cloakserve보다 먼저 회수되어야 한다."""
-    timeout = _positive_number(
-        str(_environment_positive_number("INSANE_MCP_TRANSPORT_IDLE", DEFAULT_TRANSPORT_IDLE_TIMEOUT)),
-        "INSANE_MCP_TRANSPORT_IDLE",
-    )
+    timeout = _environment_positive_number("INSANE_MCP_TRANSPORT_IDLE", DEFAULT_TRANSPORT_IDLE_TIMEOUT)
     if timeout >= 1800:
         raise InvalidSessionConfigurationError(
             "INSANE_MCP_TRANSPORT_IDLE은 CLOAKSERVE_IDLE_TIMEOUT(1800)보다 짧아야 합니다"
@@ -743,8 +740,12 @@ def build_app(registry: SessionRegistry | None = None) -> Starlette:
     """보안 사전검증·상한·유휴 회수를 갖춘 MCP ASGI 앱을 만든다."""
     server = create_server(registry)
     settings = transport_security_settings()
+    try:
+        lowlevel_server = server._lowlevel_server
+    except AttributeError as error:
+        raise RuntimeError("MCP 서버에 _lowlevel_server가 없습니다") from error
     manager = StreamableHTTPSessionManager(
-        app=server._lowlevel_server,
+        app=lowlevel_server,
         json_response=True,
         stateless=False,
         security_settings=settings,
@@ -759,26 +760,37 @@ def build_app(registry: SessionRegistry | None = None) -> Starlette:
 
     security = TransportSecurityMiddleware(settings)
     max_sessions = _transport_max_sessions()
+    pending_new_sessions = 0
 
     class TransportEndpoint:
         """매니저에 위임하기 전에 전송 보안과 신규 세션 상한을 적용한다."""
 
-        async def __call__(self, scope, receive, send) -> None:
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            nonlocal pending_new_sessions
             request = Request(scope)
             rejected = await security.validate_request(request, is_post=scope["method"] == "POST")
             if rejected is not None:
                 await rejected(scope, receive, send)
                 return
             session_id = request.headers.get("mcp-session-id")
-            if session_id not in manager._server_instances and len(manager._server_instances) >= max_sessions:
-                response = PlainTextResponse(
-                    "MCP 전송 세션 상한에 도달했습니다. 잠시 뒤 다시 시도하세요.",
-                    status_code=503,
-                    headers={"Retry-After": "1"},
-                )
-                await response(scope, receive, send)
-                return
-            await manager.handle_request(scope, receive, send)
+            is_new_session = session_id not in manager._server_instances
+            if is_new_session:
+                # 검사와 증가 사이에 await가 없어 동시 initialize도 예약분까지 상한에 포함한다.
+                if len(manager._server_instances) + pending_new_sessions >= max_sessions:
+                    response = PlainTextResponse(
+                        "MCP 전송 세션 상한에 도달했습니다. 잠시 뒤 다시 시도하세요.",
+                        status_code=503,
+                        # 유휴 회수 전 초당 재시도가 상한 상태의 부하를 증폭하지 않도록 5초를 안내한다.
+                        headers={"Retry-After": "5"},
+                    )
+                    await response(scope, receive, send)
+                    return
+                pending_new_sessions += 1
+            try:
+                await manager.handle_request(scope, receive, send)
+            finally:
+                if is_new_session:
+                    pending_new_sessions -= 1
 
     app = Starlette(
         routes=[Route("/mcp", endpoint=TransportEndpoint())],
