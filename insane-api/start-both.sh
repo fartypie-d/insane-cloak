@@ -11,9 +11,20 @@ set -uo pipefail
 
 CDP_PORT="${CLOAKSERVE_PORT:-9222}"
 API_PORT="${INSANE_API_PORT:-9223}"
+PROXY_PORT="${INSANE_SSRF_PROXY_PORT:-9225}"
 READY_TIMEOUT="${CLOAKSERVE_READY_TIMEOUT:-300}"
 
 log() { printf '%s [start-both] %s\n' "$(date -u '+%H:%M:%S')" "$*" >&2; }
+
+python3 /srv/ssrf_proxy.py &
+PROXY_PID=$!
+sleep 0.1
+if ! kill -0 "$PROXY_PID" 2>/dev/null; then
+  log "SSRF 가드 프록시 기동 실패 — 컨테이너를 내린다"
+  wait "$PROXY_PID"
+  exit 1
+fi
+log "SSRF 가드 프록시 기동 (127.0.0.1:$PROXY_PORT)"
 
 cloakserve --port="$CDP_PORT" &
 CLOAK_PID=$!
@@ -36,10 +47,10 @@ python3 /srv/server.py &
 API_PID=$!
 log "insane-api 기동 (:$API_PORT)"
 
-terminate() { kill "$CLOAK_PID" "$API_PID" 2>/dev/null; }
+terminate() { kill "$CLOAK_PID" "$API_PID" "$PROXY_PID" 2>/dev/null; }
 trap terminate TERM INT
 
-wait -n "$CLOAK_PID" "$API_PID"
+wait -n "$CLOAK_PID" "$API_PID" "$PROXY_PID"
 STATUS=$?
 log "구성 프로세스 중 하나가 종료됨 (status=$STATUS) — 컨테이너를 내린다"
 terminate

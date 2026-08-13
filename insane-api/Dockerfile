@@ -28,9 +28,10 @@ WORKDIR /srv
 # vendor/ 는 업스트림 MIT 엔진의 무수정 복사본이다. CDP 전환은 cdp_bridge.py 의
 # 임포트 시점 몽키패치로만 이뤄지므로 이 트리는 `cp` 로 재동기화할 수 있다.
 COPY vendor/ /srv/
-COPY cloak_executor.py cdp_bridge.py server.py /srv/
+COPY cloak_executor.py cdp_bridge.py server.py mcp_server.py session.py ssrf_proxy.py /srv/
 COPY start-both.sh /usr/local/bin/start-both.sh
-RUN chmod +x /usr/local/bin/start-both.sh
+RUN python3 -c 'from pathlib import Path; path = Path("/usr/local/bin/cloakserve"); source = path.read_text(); anchor = "    \"--disable-popup-blocking\",\n"; assert anchor in source, "cloakserve BASE_CHROME_ARGS 앵커를 찾을 수 없습니다"; path.write_text(source.replace(anchor, anchor + "    \"--proxy-bypass-list=<-loopback>\",\n", 1))' \
+    && chmod +x /usr/local/bin/start-both.sh
 
 # INSANE_CDP_URL 이 같은 컨테이너를 가리킨다 — 별도 브라우저 컨테이너가 없다.
 ENV PYTHONPATH=/srv \
@@ -38,6 +39,6 @@ ENV PYTHONPATH=/srv \
     INSANE_API_PORT=9223 \
     INSANE_CDP_URL=http://127.0.0.1:9222
 
-EXPOSE 9222 9223
+EXPOSE 9222 9223 9224
 
 CMD ["/usr/local/bin/start-both.sh"]

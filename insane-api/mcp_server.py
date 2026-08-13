@@ -59,6 +59,15 @@ MAX_MCP_SESSION_OWNERS = 256
 MAX_SESSION_SIDS_PER_OWNER = 64
 MAX_TERMINAL_SID_OWNERS = MAX_MCP_SESSION_OWNERS * MAX_SESSION_SIDS_PER_OWNER
 
+
+def session_cdp_url(base_url: str = "http://127.0.0.1:9222") -> str:
+    """클라이언트 입력과 무관하게 세션 Chrome에 내부 SOCKS 가드를 부착한다."""
+    proxy_port = int(os.environ.get("INSANE_SSRF_PROXY_PORT", "9225"))
+    if not 1 <= proxy_port <= 65_535:
+        raise InvalidSessionConfigurationError("INSANE_SSRF_PROXY_PORT는 유효한 포트여야 합니다")
+    separator = "&" if "?" in base_url else "?"
+    return f"{base_url}{separator}proxy=socks5://127.0.0.1:{proxy_port}"
+
 FETCH_DESCRIPTION = (
     "웹 페이지 내용을 가져올 때 최우선 사용. raw CDP(:9222)로 직접 navigate 하면 "
     "warmup·재시도·검증이 빠져 WAF 에 막힌다. 이 도구는 :9223 우회 엔진의 SSRF 검사와 "
@@ -81,12 +90,14 @@ GOTO_DESCRIPTION = (
     "현재 MCP 연결이 소유한 sid의 브라우저를 공개 HTTP(S) URL로 탐색하고 상태를 유지한다. "
     "단순히 URL 내용만 필요하면 cloak_fetch가 더 싸고 안전하다. chrome-devtools-mcp의 snapshot uid와 "
     "이 도구의 CSS selector는 좌표계가 호환되지 않으므로 섞어 쓰지 말 것. 상태 혼선을 막기 위해 "
-    "한 흐름에는 한 MCP를 권장하며, 사설·루프백 주소 탐색에는 사용하지 말 것."
+    "한 흐름에는 한 MCP를 권장하며, 사설·루프백 주소 탐색에는 사용하지 말 것. 새 탭·팝업은 지원하지 않고 즉시 닫혀 "
+    "도구 호출이 오류가 된다."
 )
 CLICK_DESCRIPTION = (
     "소유한 sid의 현재 페이지에서 CSS selector를 인간형 마우스 이동 뒤 클릭한다. snapshot uid가 아닌 "
     "CSS selector만 받으므로 chrome-devtools-mcp 셀렉터와 섞어 쓰지 말 것. 단순 내용 수집이나 다른 MCP "
-    "세션의 페이지 조작에는 사용하지 말 것; 한 흐름에는 한 MCP를 권장한다."
+    "세션의 페이지 조작에는 사용하지 말 것; 한 흐름에는 한 MCP를 권장한다. 새 탭·팝업은 지원하지 않고 즉시 닫혀 "
+    "도구 호출이 오류가 된다."
 )
 TYPE_DESCRIPTION = (
     "소유한 sid의 현재 페이지 CSS selector에 인간형 타이핑 간격으로 텍스트를 입력한다. 비밀값을 불필요하게 "
@@ -142,7 +153,7 @@ def _blocked_navigation_error(blocked_navigations: list[tuple[str, str]]) -> Cal
 
 
 class _HumanPageGuard:
-    """세션 수명 동안 CDP Fetch로 모든 문서 탐색 홉을 fail-closed 처리한다."""
+    """세션 수명 동안 CDP Fetch 요청과 팝업을 fail-closed 처리한다."""
 
     def __init__(self, context: Any, page: Any, cdp: Any) -> None:
         self.context = context
@@ -151,18 +162,39 @@ class _HumanPageGuard:
         self.blocked_navigations: list[tuple[str, str]] = []
         self._pending: set[asyncio.Task[None]] = set()
         self._closed = False
+        self.operation_lock = asyncio.Lock()
 
     async def install(self) -> None:
         loop = asyncio.get_running_loop()
 
         def schedule(event: dict[str, Any]) -> None:
+            if self._closed:
+                return
             task = loop.create_task(self._handle_pause(event))
             self._pending.add(task)
             task.add_done_callback(self._pending.discard)
 
+        def reject_popup(popup: Any) -> None:
+            if self._closed:
+                return
+            task = loop.create_task(self._close_popup(popup))
+            self._pending.add(task)
+            task.add_done_callback(self._pending.discard)
+
         self.cdp.on("Fetch.requestPaused", schedule)
-        # 문서 탐색만 멈춰 서브리소스 지연과 스텔스 표면 변경을 최소화한다.
-        await self.cdp.send("Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": "Request"}]})
+        # Fetch 패턴에 resourceType을 생략하면 모든 네트워크 리소스가 멈춘다.
+        # 문서뿐 아니라 XHR/fetch/script/img 등의 사설 대상 접근도 같은 fail-closed 판정을 거친다.
+        await self.cdp.send("Fetch.enable", {"patterns": [{"requestStage": "Request"}]})
+        # CSS 단일 페이지 조작 계약상 새 target은 지원하지 않는다. Playwright가 page를
+        # 알리는 즉시 닫고, 도구 호출은 성공으로 보이지 않게 차단 기록을 남긴다.
+        self.context.on("page", reject_popup)
+
+    async def _close_popup(self, popup: Any) -> None:
+        self.blocked_navigations.append((getattr(popup, "url", "새 탭"), "팝업은 지원하지 않습니다"))
+        try:
+            await popup.close(run_before_unload=False)
+        except Exception:
+            LOG.exception("허용되지 않은 팝업 종료 실패")
 
     async def _handle_pause(self, event: dict[str, Any]) -> None:
         request_id = event["requestId"]
@@ -182,6 +214,11 @@ class _HumanPageGuard:
             except Exception:
                 LOG.exception("CDP 탐색 차단 요청도 실패했습니다: %s", url)
 
+    async def run_serialized(self, operation: Callable[[], Awaitable[Any]]) -> Any:
+        """같은 페이지를 조작하는 호출과 차단 기록 소비를 하나씩 처리한다."""
+        async with self.operation_lock:
+            return await operation()
+
     async def close(self) -> None:
         self._closed = True
         if self._pending:
@@ -195,27 +232,10 @@ class _UnavailableHumanPageGuard:
     def __init__(self) -> None:
         self.page = None
         self.blocked_navigations: list[tuple[str, str]] = []
+        self.operation_lock = asyncio.Lock()
 
     async def close(self) -> None:
         return None
-
-
-async def cleanup_human_page(playwright: Any, browser: Any, context: Any, route_handler: Any) -> None:
-    """호환용 정리 함수: 세션 수명 가드는 레지스트리가 종료한다."""
-    if context is not None and route_handler is not None:
-        try:
-            await context.unroute("**/*", route_handler)
-        except Exception:
-            LOG.exception("탐색 route 해제 실패")
-    if browser is not None:
-        try:
-            await browser.close()
-        except Exception:
-            LOG.exception("CDP 브라우저 연결 종료 실패")
-    try:
-        await playwright.stop()
-    except Exception:
-        LOG.exception("Playwright 드라이버 종료 실패")
 
 
 def _profile_for_mcp_session(mcp_session_id: str) -> str:
@@ -254,7 +274,7 @@ def _fetch_payload(
 
 def create_server(registry: SessionRegistry | None = None) -> MCPServer:
     """독립 테스트도 가능한 MCP 서버와 도구를 만든다."""
-    registry = registry or SessionRegistry()
+    registry = registry or SessionRegistry(cdp_url=session_cdp_url())
     session_sids: dict[str, set[str]] = {}
     terminal_sid_owners: OrderedDict[str, str] = OrderedDict()
     metrics = {"close_failures_total": 0}
@@ -295,17 +315,20 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
         operation: Callable[[Any], Awaitable[dict[str, Any]]],
     ) -> CallToolResult:
         """세션 생성 시 설치한 인간형 페이지와 수명 가드를 재사용한다."""
+        guard = None
         try:
             guard = await registry.get_resource(session.sid)
-            if guard.page is None:
-                return _tool_error("세션 탐색 가드가 준비되지 않았습니다")
-            result = await operation(guard.page)
-            await guard.page.wait_for_timeout(250)
-            if guard.blocked_navigations:
-                blocked = list(guard.blocked_navigations)
-                guard.blocked_navigations.clear()
-                return _blocked_navigation_error(blocked)
-            return _tool_success(result)
+            async def run_operation() -> CallToolResult:
+                if guard.page is None:
+                    return _tool_error("세션 탐색 가드가 준비되지 않았습니다")
+                result = await operation(guard.page)
+                await guard.page.wait_for_timeout(250)
+                if guard.blocked_navigations:
+                    blocked = list(guard.blocked_navigations)
+                    guard.blocked_navigations.clear()
+                    return _blocked_navigation_error(blocked)
+                return _tool_success(result)
+            return await guard.run_serialized(run_operation)
         except Exception as exc:
             try:
                 from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
@@ -314,7 +337,8 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
                 return _tool_error(f"인간형 브라우저 런타임을 불러올 수 없습니다: {_exception_text(exc)}")
             if isinstance(exc, (PlaywrightTimeoutError, PlaywrightError)):
                 try:
-                    guard = await registry.get_resource(session.sid)
+                    if guard is None:
+                        guard = await registry.get_resource(session.sid)
                     if guard.blocked_navigations:
                         blocked = list(guard.blocked_navigations)
                         guard.blocked_navigations.clear()
@@ -386,6 +410,7 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
             return _tool_error("추적 가능한 MCP 세션 소유자 상한에 도달했습니다")
         if len(session_sids.get(mcp_session_id, set())) >= MAX_SESSION_SIDS_PER_OWNER:
             return _tool_error("현재 MCP 세션의 추적 가능한 sid 상한에 도달했습니다")
+        created = None
         try:
             created = await registry.create(_profile_for_mcp_session(mcp_session_id))
             connection = await registry.get_connection(created.sid)
@@ -403,11 +428,11 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
         except MaxSessionsExceededError as exc:
             return _tool_error(f"브라우저 세션 상한 초과: {_exception_text(exc)}")
         except (InvalidSessionConfigurationError, SessionRegistryError) as exc:
-            if 'created' in locals():
+            if created is not None:
                 await registry.end(created.sid)
             return _tool_error(f"브라우저 세션 생성 실패: {_exception_text(exc)}")
         except Exception as exc:
-            if 'created' in locals():
+            if created is not None:
                 await registry.end(created.sid)
             LOG.exception("세션 탐색 가드 설치 실패")
             return _tool_error(f"브라우저 세션 생성 실패: {_exception_text(exc)}")

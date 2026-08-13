@@ -2,10 +2,13 @@
 import os
 import sys
 import json
+import threading
 import urllib.error
 import urllib.request
 
 import pytest
+from starlette.testclient import TestClient
+from cdp_test_support import guarded_registry
 
 
 # 검증 명령은 최신 소스를 /srv에 읽기 전용 마운트한다.
@@ -81,3 +84,45 @@ def test_platform_matches_ua(browser_page, browser_version):
 
     assert "Windows NT" in user_agent
     assert platform.startswith("Win")
+
+
+def test_guarded_session_preserves_browser_fingerprint():
+    """Fetch 가드가 실제 cloak_session_new 경로의 지문을 바꾸지 않아야 한다."""
+    import mcp_server
+    registry = guarded_registry(CDP_URL, max_sessions=2, idle_timeout=60)
+    app = mcp_server.create_server(registry).streamable_http_app(
+        host=mcp_server.HOST,
+        streamable_http_path="/mcp",
+        json_response=True,
+        transport_security=mcp_server.transport_security_settings(),
+    )
+    with TestClient(app, base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
+        initialized = client.post("/mcp", headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}, json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "stealth-test", "version": "1"}}})
+        owner = initialized.headers["mcp-session-id"]
+        created = client.post("/mcp", headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Mcp-Session-Id": owner}, json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "cloak_session_new", "arguments": {}}}).json()["result"]
+        sid = json.loads(created["content"][0]["text"])["sid"]
+        endpoint = registry._sessions[sid].metadata.endpoint
+        observed = []
+
+        def inspect_guarded_page() -> None:
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.connect_over_cdp(endpoint)
+                try:
+                    page = browser.contexts[0].pages[-1]
+                    observed.extend((
+                        page.evaluate("navigator.webdriver"),
+                        page.evaluate("Object.getOwnPropertyNames(window).filter((name) => name.startsWith('cdc_'))"),
+                        page.evaluate("navigator.platform"),
+                        page.evaluate("String(window.open)"),
+                    ))
+                finally:
+                    browser.close()
+
+        inspector = threading.Thread(target=inspect_guarded_page)
+        inspector.start()
+        inspector.join()
+        assert observed[0] is False
+        assert observed[1] == []
+    assert observed[2].startswith("Win")
+    assert "native code" in observed[3]

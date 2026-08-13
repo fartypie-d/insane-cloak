@@ -84,6 +84,26 @@ def test_forged_origin_is_rejected() -> None:
     assert response.status_code == 403
 
 
+def test_create_server_default_registry_uses_proxy_attached_cdp_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """주입 레지스트리가 없으면 실제 세션 생성 경로에 SOCKS 가드 URL을 넘긴다."""
+    captured = []
+
+    class CapturingRegistry:
+        def __init__(self, *, cdp_url: str) -> None:
+            captured.append(cdp_url)
+
+    monkeypatch.setattr(mcp_server, "SessionRegistry", CapturingRegistry)
+    monkeypatch.setattr(
+        mcp_server,
+        "session_cdp_url",
+        lambda: "http://127.0.0.1:9222?proxy=socks5://127.0.0.1:9225",
+    )
+
+    mcp_server.create_server()
+
+    assert captured == ["http://127.0.0.1:9222?proxy=socks5://127.0.0.1:9225"]
+
+
 @pytest.mark.anyio
 async def test_run_enables_loopback_transport_security(monkeypatch: pytest.MonkeyPatch) -> None:
     """실제 기동 경로도 Origin/DNS 리바인딩 가드를 명시적으로 전달한다."""

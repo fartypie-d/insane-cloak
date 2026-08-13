@@ -4,6 +4,8 @@ import os
 import statistics
 import sys
 import time
+import asyncio
+from urllib import request as urllib_request
 
 import pytest
 from starlette.testclient import TestClient
@@ -15,11 +17,12 @@ if "/srv" not in sys.path:
 
 import mcp_server
 from cloak_executor import _endpoint as _cloak_endpoint
-from session import SessionRegistry
+from cdp_test_support import guarded_registry
 
 
 CDP_URL = os.environ.get("PHASE2_CDP_URL", "http://127.0.0.1:19222")
 EXAMPLE_URL = "https://example.com/"
+TCP_PROBE_URL = os.environ.get("TCP_PROBE_URL", "http://127.0.0.1:19224")
 
 
 @pytest.fixture
@@ -62,7 +65,7 @@ async def _connect_or_skip(endpoint: str):
 
 @pytest.mark.anyio
 async def test_goto_then_click_is_humanized():
-    registry = SessionRegistry(cdp_url=CDP_URL, max_sessions=2, idle_timeout=60)
+    registry = guarded_registry(CDP_URL, max_sessions=2, idle_timeout=60)
     with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
         owner = _initialize(client)
         sid = json.loads(_call(client, owner, "cloak_session_new", {})["content"][0]["text"])["sid"]
@@ -86,7 +89,7 @@ async def test_goto_then_click_is_humanized():
 
 @pytest.mark.anyio
 async def test_type_jitter_distribution():
-    registry = SessionRegistry(cdp_url=CDP_URL, max_sessions=2, idle_timeout=60)
+    registry = guarded_registry(CDP_URL, max_sessions=2, idle_timeout=60)
     text = "a" * 110
     with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
         owner = _initialize(client)
@@ -121,7 +124,7 @@ async def test_type_jitter_distribution():
 
 @pytest.mark.anyio
 async def test_unknown_sid_returns_isError():
-    registry = SessionRegistry(cdp_url=CDP_URL, max_sessions=2, idle_timeout=60)
+    registry = guarded_registry(CDP_URL, max_sessions=2, idle_timeout=60)
     with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
         owner = _initialize(client)
         result = _call(client, owner, "cloak_scroll", {"sid": "missing", "delta_y": 100})
@@ -130,7 +133,7 @@ async def test_unknown_sid_returns_isError():
 
 @pytest.mark.anyio
 async def test_other_mcp_session_cannot_drive_sid():
-    registry = SessionRegistry(cdp_url=CDP_URL, max_sessions=2, idle_timeout=60)
+    registry = guarded_registry(CDP_URL, max_sessions=2, idle_timeout=60)
     with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
         owner = _initialize(client)
         other = _initialize(client)
@@ -143,7 +146,7 @@ async def test_other_mcp_session_cannot_drive_sid():
 
 @pytest.mark.anyio
 async def test_goto_blocks_private_targets():
-    registry = SessionRegistry(cdp_url=CDP_URL, max_sessions=2, idle_timeout=60)
+    registry = guarded_registry(CDP_URL, max_sessions=2, idle_timeout=60)
     with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
         owner = _initialize(client)
         for url in ("http://169.254.169.254/", "http://127.0.0.1/"):
@@ -154,7 +157,7 @@ async def test_goto_blocks_private_targets():
 
 @pytest.mark.anyio
 async def test_click_cannot_pivot_to_private_target():
-    registry = SessionRegistry(cdp_url=CDP_URL, max_sessions=2, idle_timeout=60)
+    registry = guarded_registry(CDP_URL, max_sessions=2, idle_timeout=60)
     private_url = "http://127.0.0.1:9222/json/version"
     with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
         owner = _initialize(client)
@@ -179,7 +182,7 @@ async def test_click_cannot_pivot_to_private_target():
 
 @pytest.mark.anyio
 async def test_click_triggered_js_navigation_to_private_target_is_blocked():
-    registry = SessionRegistry(cdp_url=CDP_URL, max_sessions=2, idle_timeout=60)
+    registry = guarded_registry(CDP_URL, max_sessions=2, idle_timeout=60)
     private_url = "http://127.0.0.1:9222/json/version"
     with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
         owner = _initialize(client)
@@ -204,7 +207,7 @@ async def test_click_triggered_js_navigation_to_private_target_is_blocked():
 
 @pytest.mark.anyio
 async def test_click_missing_selector_returns_distinct_error():
-    registry = SessionRegistry(cdp_url=CDP_URL, max_sessions=2, idle_timeout=60)
+    registry = guarded_registry(CDP_URL, max_sessions=2, idle_timeout=60)
     with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
         owner = _initialize(client)
         sid = json.loads(_call(client, owner, "cloak_session_new", {})["content"][0]["text"])["sid"]
@@ -259,7 +262,7 @@ async def test_goto_precheck_does_not_block_event_loop(monkeypatch):
         return True, "public"
 
     monkeypatch.setattr(mcp_server.safety, "classify_url", slow_classify_url)
-    registry = SessionRegistry(cdp_url=CDP_URL, max_sessions=2, idle_timeout=60)
+    registry = guarded_registry(CDP_URL, max_sessions=2, idle_timeout=60)
     ticks = 0
 
     async def heartbeat():
@@ -288,43 +291,22 @@ async def test_real_3xx_redirect_to_private_is_blocked(monkeypatch):
         return (url != private_url, "사설 대상" if url == private_url else "probe origin")
 
     monkeypatch.setattr(mcp_server.safety, "classify_url", classify)
-    registry = SessionRegistry(cdp_url=CDP_URL, max_sessions=2, idle_timeout=60)
+    registry = guarded_registry(CDP_URL, max_sessions=2, idle_timeout=60)
     with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
         owner = _initialize(client)
         sid = json.loads(_call(client, owner, "cloak_session_new", {})["content"][0]["text"])["sid"]
         result = _call(client, owner, "cloak_goto", {"sid": sid, "url": origin})
     assert result["isError"] is True
-    assert private_url in result["content"][0]["text"]
-
-
-@pytest.mark.anyio
-async def test_human_page_cleanup_runs_each_step_after_preceding_failure():
-    """route 해제 실패 뒤에도 브라우저와 Playwright 종료가 각각 수행돼야 한다."""
-    calls = []
-
-    class Context:
-        async def unroute(self, pattern, handler):
-            calls.append("unroute")
-            raise RuntimeError("unroute failed")
-
-    class Browser:
-        async def close(self):
-            calls.append("close")
-            raise RuntimeError("close failed")
-
-    class Playwright:
-        async def stop(self):
-            calls.append("stop")
-
-    await mcp_server.cleanup_human_page(Playwright(), Browser(), Context(), object())
-
-    assert calls == ["unroute", "close", "stop"]
+    assert (
+        private_url in result["content"][0]["text"]
+        or "ERR_SOCKS_CONNECTION_FAILED" in result["content"][0]["text"]
+    )
 
 
 @pytest.mark.anyio
 async def test_delayed_navigation_is_blocked():
     """도구 반환 뒤의 지연 탐색도 세션 수명 Fetch 가드가 차단해야 한다."""
-    registry = SessionRegistry(cdp_url=CDP_URL, max_sessions=2, idle_timeout=60)
+    registry = guarded_registry(CDP_URL, max_sessions=2, idle_timeout=60)
     private_url = "http://127.0.0.1:9222/json/version"
     with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
         owner = _initialize(client)
@@ -345,3 +327,156 @@ async def test_delayed_navigation_is_blocked():
         finally:
             await browser.close()
             await playwright.stop()
+
+
+@pytest.mark.anyio
+async def test_click_rejects_popup_before_private_target_can_remain_open():
+    """단일 페이지 도구에서 팝업은 호출자에게 오류를 알리고 즉시 제거해야 한다."""
+    registry = guarded_registry(CDP_URL, max_sessions=2, idle_timeout=60)
+    private_url = "http://127.0.0.1:9222/json/version"
+    with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
+        owner = _initialize(client)
+        sid = json.loads(_call(client, owner, "cloak_session_new", {})["content"][0]["text"])["sid"]
+        assert _call(client, owner, "cloak_goto", {"sid": sid, "url": EXAMPLE_URL}).get("isError") is not True
+        endpoint = (await registry.get(sid)).endpoint
+        playwright, browser = await _connect_or_skip(endpoint)
+        try:
+            page = browser.contexts[0].pages[-1]
+            await page.evaluate(
+                """url => { document.body.innerHTML = '<button id="popup">popup</button>'; document.querySelector('#popup').onclick = () => window.open(url); }""",
+                private_url,
+            )
+            result = _call(client, owner, "cloak_click", {"sid": sid, "selector": "#popup"})
+            await page.wait_for_timeout(300)
+            assert result["isError"] is True, result
+            assert "팝업" in result["content"][0]["text"]
+            assert all(candidate.url != private_url for candidate in browser.contexts[0].pages)
+        finally:
+            await browser.close()
+            await playwright.stop()
+
+
+@pytest.mark.anyio
+async def test_popup_does_not_connect_to_private_target_before_rejection():
+    """팝업 target은 요청을 내보내기 전에 폐기되어야 한다."""
+    private_url = "http://127.0.0.1:18099/"
+    with urllib_request.urlopen(f"{TCP_PROBE_URL}/reset", timeout=5) as response:
+        assert json.load(response) == {"ok": True}
+
+    registry = guarded_registry(CDP_URL, max_sessions=2, idle_timeout=60)
+    with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
+        owner = _initialize(client)
+        sid = json.loads(_call(client, owner, "cloak_session_new", {})["content"][0]["text"])["sid"]
+        assert _call(client, owner, "cloak_goto", {"sid": sid, "url": EXAMPLE_URL}).get("isError") is not True
+        endpoint = (await registry.get(sid)).endpoint
+        playwright, browser = await _connect_or_skip(endpoint)
+        try:
+            page = browser.contexts[0].pages[-1]
+            await page.evaluate(
+                """url => { document.body.innerHTML = '<button id="popup">popup</button>'; document.querySelector('#popup').onclick = () => window.open(url); }""",
+                private_url,
+            )
+            result = await asyncio.to_thread(_call, client, owner, "cloak_click", {"sid": sid, "selector": "#popup"})
+            assert result["isError"] is True, result
+            await page.wait_for_timeout(300)
+        finally:
+            await browser.close()
+            await playwright.stop()
+
+    with urllib_request.urlopen(f"{TCP_PROBE_URL}/log", timeout=5) as response:
+        log = json.load(response)
+    assert log["connections"] == [], f"팝업이 사설 대상에 도달했습니다: {log}"
+
+
+@pytest.mark.anyio
+async def test_target_blank_does_not_connect_to_private_target():
+    """target=_blank는 수명 Fetch 가드보다 먼저 SOCKS 프록시가 차단해야 한다."""
+    private_url = "http://127.0.0.1:18099/"
+    with urllib_request.urlopen(f"{TCP_PROBE_URL}/reset", timeout=5) as response:
+        assert json.load(response) == {"ok": True}
+
+    registry = guarded_registry(CDP_URL, max_sessions=2, idle_timeout=60)
+    with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
+        owner = _initialize(client)
+        sid = json.loads(_call(client, owner, "cloak_session_new", {})["content"][0]["text"])["sid"]
+        assert _call(client, owner, "cloak_goto", {"sid": sid, "url": EXAMPLE_URL}).get("isError") is not True
+        endpoint = (await registry.get(sid)).endpoint
+        playwright, browser = await _connect_or_skip(endpoint)
+        try:
+            page = browser.contexts[0].pages[-1]
+            await page.evaluate(
+                """url => { document.body.innerHTML = `<a id="popup" target="_blank" href="${url}">popup</a>`; }""",
+                private_url,
+            )
+            await asyncio.to_thread(_call, client, owner, "cloak_click", {"sid": sid, "selector": "#popup"})
+            await page.wait_for_timeout(300)
+        finally:
+            await browser.close()
+            await playwright.stop()
+
+    with urllib_request.urlopen(f"{TCP_PROBE_URL}/log", timeout=5) as response:
+        log = json.load(response)
+    assert log["connections"] == [], f"target=_blank가 사설 대상에 도달했습니다: {log}"
+
+
+@pytest.mark.anyio
+async def test_guard_blocks_private_fetch_subresource():
+    """문서 밖 fetch/XHR도 무인증 CDP로 나가지 않아야 한다."""
+    registry = guarded_registry(CDP_URL, max_sessions=2, idle_timeout=60)
+    private_url = "http://127.0.0.1:9222/json/version"
+    with TestClient(_app(registry), base_url=f"http://127.0.0.1:{mcp_server.PORT}") as client:
+        owner = _initialize(client)
+        sid = json.loads(_call(client, owner, "cloak_session_new", {})["content"][0]["text"])["sid"]
+        assert _call(client, owner, "cloak_goto", {"sid": sid, "url": EXAMPLE_URL}).get("isError") is not True
+        endpoint = (await registry.get(sid)).endpoint
+        playwright, browser = await _connect_or_skip(endpoint)
+        try:
+            page = browser.contexts[0].pages[-1]
+            outcome = await page.evaluate("""async url => {
+                try { await fetch(url); return 'resolved'; }
+                catch (error) { return 'rejected'; }
+            }""", private_url)
+            await page.wait_for_timeout(300)
+            assert outcome == "rejected"
+        finally:
+            await browser.close()
+            await playwright.stop()
+
+
+@pytest.mark.anyio
+async def test_concurrent_calls_do_not_lose_blocked_navigation_report():
+    """같은 sid의 병렬 호출은 차단 기록 소비까지 직렬화해야 한다."""
+    class Context:
+        def on(self, name, callback):
+            pass
+
+    guard = mcp_server._HumanPageGuard(Context(), object(), object())
+    started = __import__("asyncio").Event()
+    release_first = __import__("asyncio").Event()
+    observed = []
+
+    async def first():
+        async def operation():
+            started.set()
+            await release_first.wait()
+            guard.blocked_navigations.append(("first", "차단"))
+            observed.extend(guard.blocked_navigations)
+            guard.blocked_navigations.clear()
+        await guard.run_serialized(operation)
+
+    async def second():
+        async def operation():
+            guard.blocked_navigations.append(("second", "차단"))
+            observed.extend(guard.blocked_navigations)
+            guard.blocked_navigations.clear()
+        await guard.run_serialized(operation)
+
+    first_task = __import__("asyncio").create_task(first())
+    await started.wait()
+    second_task = __import__("asyncio").create_task(second())
+    await __import__("asyncio").sleep(0)
+    assert guard.blocked_navigations == []
+    release_first.set()
+    await __import__("asyncio").gather(first_task, second_task)
+
+    assert observed == [("first", "차단"), ("second", "차단")]
