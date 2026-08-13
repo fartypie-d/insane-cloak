@@ -9,7 +9,8 @@ import socket
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from typing import Final
 
 from engine import safety
@@ -20,9 +21,11 @@ HOST: Final = "127.0.0.1"
 PORT: Final = int(os.environ.get("INSANE_SSRF_PROXY_PORT", "9225"))
 CONNECT_TIMEOUT_SECONDS: Final = float(os.environ.get("INSANE_SSRF_PROXY_CONNECT_TIMEOUT", "5"))
 RELAY_TIMEOUT_SECONDS: Final = float(os.environ.get("INSANE_SSRF_PROXY_RELAY_TIMEOUT", "30"))
+DNS_RESOLUTION_TIMEOUT_SECONDS: Final = float(os.environ.get("INSANE_SSRF_PROXY_DNS_TIMEOUT", "5"))
 MAX_CONNECTIONS: Final = int(os.environ.get("INSANE_SSRF_PROXY_MAX_CONNECTIONS", "32"))
 LOG_INTERVAL_SECONDS: Final = float(os.environ.get("INSANE_SSRF_PROXY_LOG_INTERVAL", "5"))
 BUFFER_SIZE: Final = 65_536
+RATE_LIMIT_KEY_LIMIT: Final = 1_024
 
 
 class TargetBlockedError(Exception):
@@ -34,7 +37,7 @@ class _RateLimitedLogger:
 
     def __init__(self, interval: float) -> None:
         self.interval = interval
-        self._last: dict[str, float] = {}
+        self._last: OrderedDict[str, float] = OrderedDict()
         self._lock = threading.Lock()
 
     def warning(self, key: str, message: str, *args: object) -> None:
@@ -44,10 +47,15 @@ class _RateLimitedLogger:
             if now - previous < self.interval:
                 return
             self._last[key] = now
+            self._last.move_to_end(key)
+            while len(self._last) > RATE_LIMIT_KEY_LIMIT:
+                self._last.popitem(last=False)
         LOG.warning(message, *args)
 
 
 BLOCK_LOG = _RateLimitedLogger(LOG_INTERVAL_SECONDS)
+_DNS_WORKERS = ThreadPoolExecutor(max_workers=MAX_CONNECTIONS, thread_name_prefix="ssrf-dns")
+_DNS_SLOTS = threading.BoundedSemaphore(MAX_CONNECTIONS)
 
 
 def _target_url(host: str, port: int) -> str:
@@ -61,6 +69,26 @@ def _validated_port(port: int) -> None:
         raise TargetBlockedError("유효하지 않은 대상 포트")
 
 
+def _resolve_addresses(host: str, port: int):
+    """libc DNS 호출을 유한 대기하고 포화 시에도 fail-closed 처리한다."""
+    if not _DNS_SLOTS.acquire(blocking=False):
+        raise TargetBlockedError("DNS 해석 작업 상한 초과")
+    future = _DNS_WORKERS.submit(
+        socket.getaddrinfo, host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP
+    )
+    try:
+        result = future.result(timeout=DNS_RESOLUTION_TIMEOUT_SECONDS)
+        _DNS_SLOTS.release()
+        return result
+    except FuturesTimeoutError as exc:
+        # libc 호출은 취소되지 않는다. 완료될 때만 슬롯을 돌려줘 대기열 무한 축적도 막는다.
+        future.add_done_callback(lambda _: _DNS_SLOTS.release())
+        raise TargetBlockedError("DNS 해석 시간 초과") from exc
+    except (OSError, ValueError) as exc:
+        _DNS_SLOTS.release()
+        raise TargetBlockedError(f"DNS 해석 실패: {type(exc).__name__}") from exc
+
+
 def resolve_target(host: str, port: int) -> list[tuple[int, tuple[str, int] | tuple[str, int, int, int]]]:
     """공유 정책으로 판정하고, 판정한 공개 IP만 반환한다.
 
@@ -70,13 +98,9 @@ def resolve_target(host: str, port: int) -> list[tuple[int, tuple[str, int] | tu
     _validated_port(port)
     if not host or "\x00" in host:
         raise TargetBlockedError("유효하지 않은 대상 호스트")
-    allowed, reason = safety.classify_url(_target_url(host, port), allow_private=False)
-    if not allowed:
-        raise TargetBlockedError(f"공유 정책 차단: {reason}")
-    try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
-    except (OSError, ValueError) as exc:
-        raise TargetBlockedError(f"DNS 해석 실패: {type(exc).__name__}") from exc
+    # 호스트명 분류는 DNS 실패를 허용하는 업스트림 정책을 포함한다. 여기서는 해석 결과 IP만
+    # 판정하므로 DNS 왕복을 하나로 유지하고 fail-open 순서 의존성을 제거한다.
+    infos = _resolve_addresses(host, port)
     if not infos:
         raise TargetBlockedError("DNS 해석 결과가 없습니다")
 
@@ -90,14 +114,7 @@ def resolve_target(host: str, port: int) -> list[tuple[int, tuple[str, int] | tu
             parsed_ip = ipaddress.ip_address(ip)
         except ValueError as exc:
             raise TargetBlockedError("DNS 해석 결과가 IP 주소가 아닙니다") from exc
-        if (
-            parsed_ip.is_private
-            or parsed_ip.is_loopback
-            or parsed_ip.is_link_local
-            or parsed_ip.is_reserved
-            or parsed_ip.is_multicast
-            or parsed_ip.is_unspecified
-        ):
+        if not parsed_ip.is_global:
             raise TargetBlockedError(f"내부 주소 차단: {ip}")
         ip_allowed, ip_reason = safety.classify_url(_target_url(ip, port), allow_private=False)
         if not ip_allowed:
@@ -154,6 +171,8 @@ def _relay(left: socket.socket, right: socket.socket) -> None:
 
 def _handle_client(client: socket.socket) -> None:
     upstream: socket.socket | None = None
+    host = "알 수 없는 호스트"
+    port = 0
     client.settimeout(CONNECT_TIMEOUT_SECONDS)
     try:
         version, method_count = _recv_exact(client, 2)
@@ -166,18 +185,18 @@ def _handle_client(client: socket.socket) -> None:
         if version != 5 or command != 1 or reserved != 0:
             client.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
             return
-        if address_type == 1:
-            host = socket.inet_ntop(socket.AF_INET, _recv_exact(client, 4))
-        elif address_type == 4:
-            host = socket.inet_ntop(socket.AF_INET6, _recv_exact(client, 16))
-        elif address_type == 3:
-            length = _recv_exact(client, 1)[0]
-            host = _recv_exact(client, length).decode("idna")
-        else:
-            client.sendall(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
-            return
-        port = int.from_bytes(_recv_exact(client, 2), "big")
         try:
+            if address_type == 1:
+                host = socket.inet_ntop(socket.AF_INET, _recv_exact(client, 4))
+            elif address_type == 4:
+                host = socket.inet_ntop(socket.AF_INET6, _recv_exact(client, 16))
+            elif address_type == 3:
+                length = _recv_exact(client, 1)[0]
+                host = _recv_exact(client, length).decode("idna")
+            else:
+                client.sendall(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+                return
+            port = int.from_bytes(_recv_exact(client, 2), "big")
             targets = resolve_target(host, port)
             upstream = _connect_verified(targets)
         except (TargetBlockedError, UnicodeError) as exc:
@@ -185,6 +204,7 @@ def _handle_client(client: socket.socket) -> None:
             client.sendall(b"\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00")
             return
         client.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+        client.settimeout(RELAY_TIMEOUT_SECONDS)
         _relay(client, upstream)
     except (ConnectionError, OSError, TimeoutError):
         return
@@ -194,30 +214,50 @@ def _handle_client(client: socket.socket) -> None:
         client.close()
 
 
-def serve() -> None:
+def serve(listener: socket.socket | None = None, stop_event: threading.Event | None = None) -> None:
     """루프백 수신 소켓과 유한 워커 풀을 기동한다."""
     if MAX_CONNECTIONS <= 0:
         raise ValueError("INSANE_SSRF_PROXY_MAX_CONNECTIONS는 양의 정수여야 합니다")
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener, ThreadPoolExecutor(max_workers=MAX_CONNECTIONS) as workers:
+    owns_listener = listener is None
+    if listener is None:
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind((HOST, PORT))
         listener.listen(MAX_CONNECTIONS)
-        LOG.info("SSRF SOCKS5 가드 기동: %s:%s, 동시 연결 상한=%s", HOST, PORT, MAX_CONNECTIONS)
-        slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
-        while True:
-            client, address = listener.accept()
-            if not slots.acquire(blocking=False):
-                BLOCK_LOG.warning("capacity", "SOCKS 연결 상한 초과로 즉시 거부: %s", address)
-                client.close()
-                continue
-
-            def run(connection: socket.socket = client) -> None:
+    listener.settimeout(0.2)
+    try:
+        with ThreadPoolExecutor(max_workers=MAX_CONNECTIONS) as workers:
+            LOG.info("SSRF SOCKS5 가드 기동: %s:%s, 동시 연결 상한=%s", HOST, PORT, MAX_CONNECTIONS)
+            slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+            while stop_event is None or not stop_event.is_set():
+                client: socket.socket | None = None
                 try:
-                    _handle_client(connection)
-                finally:
-                    slots.release()
+                    client, address = listener.accept()
+                except socket.timeout:
+                    continue
+                except OSError as exc:
+                    BLOCK_LOG.warning("accept", "SOCKS accept 실패, 계속 대기: %s", exc)
+                    continue
+                if not slots.acquire(blocking=False):
+                    BLOCK_LOG.warning("capacity", "SOCKS 연결 상한 초과로 즉시 거부: %s", address)
+                    client.close()
+                    continue
 
-            workers.submit(run)
+                def run(connection: socket.socket = client) -> None:
+                    try:
+                        _handle_client(connection)
+                    finally:
+                        slots.release()
+
+                try:
+                    workers.submit(run)
+                except RuntimeError:
+                    client.close()
+                    slots.release()
+                    raise
+    finally:
+        if owns_listener:
+            listener.close()
 
 
 def main() -> int:

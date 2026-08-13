@@ -18,13 +18,24 @@ log() { printf '%s [start-both] %s\n' "$(date -u '+%H:%M:%S')" "$*" >&2; }
 
 python3 /srv/ssrf_proxy.py &
 PROXY_PID=$!
-sleep 0.1
-if ! kill -0 "$PROXY_PID" 2>/dev/null; then
-  log "SSRF 가드 프록시 기동 실패 — 컨테이너를 내린다"
+for _ in $(seq 1 "$READY_TIMEOUT"); do
+  if python3 -c "import socket; socket.create_connection(('127.0.0.1', ${PROXY_PORT}), timeout=1).close()" 2>/dev/null; then
+    log "SSRF 가드 프록시 준비 완료 (127.0.0.1:$PROXY_PORT)"
+    break
+  fi
+  if ! kill -0 "$PROXY_PID" 2>/dev/null; then
+    log "SSRF 가드 프록시 기동 실패 — 컨테이너를 내린다"
+    wait "$PROXY_PID"
+    exit $?
+  fi
+  sleep 1
+done
+if ! python3 -c "import socket; socket.create_connection(('127.0.0.1', ${PROXY_PORT}), timeout=1).close()" 2>/dev/null; then
+  log "SSRF 가드 프록시 준비 시간 초과 — 컨테이너를 내린다"
+  kill "$PROXY_PID" 2>/dev/null
   wait "$PROXY_PID"
-  exit 1
+  exit $?
 fi
-log "SSRF 가드 프록시 기동 (127.0.0.1:$PROXY_PORT)"
 
 cloakserve --port="$CDP_PORT" &
 CLOAK_PID=$!
