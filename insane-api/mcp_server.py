@@ -41,7 +41,6 @@ from cloak_executor import _endpoint as _cloak_endpoint  # noqa: E402
 
 
 LOG = logging.getLogger("insane-mcp")
-HOST = "127.0.0.1"
 PORT = int(os.environ.get("INSANE_MCP_PORT", "9224"))
 FETCH_URL = f"http://127.0.0.1:{int(os.environ.get('INSANE_API_PORT', '9223'))}/fetch"
 FETCH_TIMEOUT_SECONDS = 150
@@ -58,6 +57,19 @@ _PROFILE_SECRET = secrets.token_bytes(32)
 MAX_MCP_SESSION_OWNERS = 256
 MAX_SESSION_SIDS_PER_OWNER = 64
 MAX_TERMINAL_SID_OWNERS = MAX_MCP_SESSION_OWNERS * MAX_SESSION_SIDS_PER_OWNER
+
+
+def in_container() -> bool:
+    """Cloakserve와 같은 표식으로 컨테이너 실행 여부를 판별한다."""
+    return os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv")
+
+
+def binding_host() -> str:
+    """컨테이너 포트 매핑에는 전체 인터페이스, 로컬 실행에는 루프백을 쓴다."""
+    return "0.0.0.0" if in_container() else "127.0.0.1"
+
+
+HOST = binding_host()
 
 
 def session_cdp_url(base_url: str = "http://127.0.0.1:9222") -> str:
@@ -538,7 +550,7 @@ def create_server(registry: SessionRegistry | None = None) -> MCPServer:
 def build_app():
     """실제 기동과 동일한 보안 설정으로 MCP ASGI 앱을 만든다."""
     return create_server().streamable_http_app(
-        host=HOST,
+        host=binding_host(),
         streamable_http_path="/mcp",
         json_response=True,
         transport_security=transport_security_settings(),
@@ -546,9 +558,9 @@ def build_app():
 
 
 async def run() -> None:
-    """로컬 루프백에만 MCP HTTP 전송을 기동한다."""
+    """컨테이너에서는 포트 매핑용 전체 인터페이스에 MCP HTTP 전송을 기동한다."""
     await create_server().run_streamable_http_async(
-        host=HOST,
+        host=binding_host(),
         port=PORT,
         streamable_http_path="/mcp",
         transport_security=transport_security_settings(),

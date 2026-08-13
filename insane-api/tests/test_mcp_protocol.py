@@ -3,6 +3,8 @@ import json
 import sys
 import time
 from urllib.error import HTTPError
+from urllib.error import URLError
+from urllib.request import Request, urlopen
 
 import pytest
 from starlette.testclient import TestClient
@@ -34,6 +36,49 @@ def _app_with_registry(registry):
 
 def _base_url() -> str:
     return f"http://127.0.0.1:{mcp_server.PORT}"
+
+
+def test_binding_host_follows_container_convention(monkeypatch: pytest.MonkeyPatch) -> None:
+    """컨테이너는 포트 매핑을 위해 전체 인터페이스, 로컬은 루프백을 쓴다."""
+    monkeypatch.setattr(mcp_server, "in_container", lambda: True)
+    assert mcp_server.binding_host() == "0.0.0.0"
+
+    monkeypatch.setattr(mcp_server, "in_container", lambda: False)
+    assert mcp_server.binding_host() == "127.0.0.1"
+
+
+def test_host_published_mcp_accepts_initialize() -> None:
+    """호스트 포트 매핑을 거친 MCP 초기화가 세션 식별자를 발급한다."""
+    payload = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "reachability-test", "version": "1"},
+            },
+        }
+    ).encode("utf-8")
+    request = Request(
+        "http://127.0.0.1:19224/mcp",
+        data=payload,
+        # 프로브가 19224→9224로 remap 해 Host 포트가 어긋나므로, 프로덕션(9224:9224)과 동일한 Host를 보낸다. 이 테스트가 보는 것은 컨테이너 밖에서 소켓에 닿는가이지 Host 가드가 아니다.
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "Host": f"127.0.0.1:{mcp_server.PORT}",
+        },
+        method="POST",
+    )
+
+    try:
+        with urlopen(request, timeout=10) as response:
+            assert response.status == 200
+            assert response.headers.get("mcp-session-id")
+    except (OSError, URLError) as exc:
+        pytest.fail(f"호스트 공개 MCP(127.0.0.1:19224)에 연결할 수 없습니다: {exc}")
 
 
 def _initialize(client: TestClient) -> str:
@@ -84,6 +129,19 @@ def test_forged_origin_is_rejected() -> None:
     assert response.status_code == 403
 
 
+@pytest.mark.parametrize("host", ["127.0.0.1:19224", "evil.example"])
+def test_forged_host_is_rejected(host: str) -> None:
+    """DNS 리바인딩 가드는 허가하지 않은 Host를 반드시 거부한다."""
+    with TestClient(_app(), base_url=_base_url()) as client:
+        response = client.post(
+            "/mcp",
+            headers={"Host": host, "Content-Type": "application/json"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+
+    assert response.status_code == 421
+
+
 def test_create_server_default_registry_uses_proxy_attached_cdp_url(monkeypatch: pytest.MonkeyPatch) -> None:
     """주입 레지스트리가 없으면 실제 세션 생성 경로에 SOCKS 가드 URL을 넘긴다."""
     captured = []
@@ -117,7 +175,7 @@ async def test_run_enables_loopback_transport_security(monkeypatch: pytest.Monke
 
     await mcp_server.run()
 
-    assert received["host"] == "127.0.0.1"
+    assert received["host"] == mcp_server.binding_host()
     assert received["port"] == mcp_server.PORT
     assert "transport_security" in received
     security = received["transport_security"]
