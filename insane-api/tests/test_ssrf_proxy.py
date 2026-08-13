@@ -54,6 +54,13 @@ def _socks_connect(port, request, chunks=None):
         ("169.254.169.254", True),
         ("fc00::1", True),
         ("::ffff:100.64.0.5", True),
+        ("64:ff9b::7f00:1", True),
+        ("64:ff9b::6464:1", True),
+        ("64:ff9b:1::7f00:1", True),
+        ("::127.0.0.1", True),
+        ("2002:7f00:1::1", True),
+        ("224.0.0.1", True),
+        ("ff02::1", True),
         ("198.18.0.1", True),
         ("192.0.0.1", True),
         ("8.8.8.8", False),
@@ -113,19 +120,65 @@ def test_socks5_wire_protocol_allows_public_target(socks_server, monkeypatch):
         peer.close()
 
 
-def test_serve_survives_accept_oserror(monkeypatch):
-    """EMFILE 같은 accept 오류 하나가 프록시 프로세스를 끝내면 안 된다."""
+def test_serve_backs_off_after_repeated_accept_oserror(monkeypatch):
+    """지속적인 EMFILE은 재시도 간격을 늘려 CPU 스핀을 막아야 한다."""
     stop = threading.Event()
+    sleeps = []
+    attempts = 0
 
     class Listener:
         def settimeout(self, timeout):
             pass
 
         def accept(self):
-            stop.set()
+            nonlocal attempts
+            attempts += 1
+            if attempts > 3:
+                stop.set()
+                raise socket.timeout()
             raise OSError("EMFILE")
 
+    monkeypatch.setattr(ssrf_proxy.time, "sleep", lambda delay: sleeps.append(delay))
     ssrf_proxy.serve(Listener(), stop)
+    assert sleeps == [ssrf_proxy.ACCEPT_BACKOFF_INITIAL_SECONDS,
+                      ssrf_proxy.ACCEPT_BACKOFF_INITIAL_SECONDS * 2,
+                      ssrf_proxy.ACCEPT_BACKOFF_INITIAL_SECONDS * 4]
+
+
+def test_resolve_addresses_releases_slot_when_submit_fails(monkeypatch):
+    """종료 중 submit 실패도 확보한 DNS 슬롯을 반드시 반환해야 한다."""
+    slots = threading.BoundedSemaphore(1)
+
+    class FailingWorkers:
+        def submit(self, *args, **kwargs):
+            raise RuntimeError("인터프리터 종료")
+
+    monkeypatch.setattr(ssrf_proxy, "_DNS_SLOTS", slots)
+    monkeypatch.setattr(ssrf_proxy, "_DNS_WORKERS", FailingWorkers())
+
+    with pytest.raises(RuntimeError, match="인터프리터 종료"):
+        ssrf_proxy._resolve_addresses("example.test", 443)
+    assert slots.acquire(blocking=False)
+
+
+def test_resolve_addresses_releases_slot_after_unexpected_worker_error(monkeypatch):
+    """예상 밖 워커 예외도 완료 콜백이 DNS 슬롯을 정확히 한 번 반환해야 한다."""
+    from concurrent.futures import Future
+
+    slots = threading.BoundedSemaphore(1)
+    future = Future()
+    future.set_exception(RuntimeError("예상 밖 오류"))
+
+    class Workers:
+        def submit(self, *args, **kwargs):
+            return future
+
+    monkeypatch.setattr(ssrf_proxy, "_DNS_SLOTS", slots)
+    monkeypatch.setattr(ssrf_proxy, "_DNS_WORKERS", Workers())
+
+    with pytest.raises(RuntimeError, match="예상 밖 오류"):
+        ssrf_proxy._resolve_addresses("example.test", 443)
+    assert slots.acquire(blocking=False)
 
 
 def test_rate_limited_logger_evicts_old_keys(monkeypatch):
@@ -192,3 +245,15 @@ def test_dockerfile_installs_loopback_proxy_bypass_guard():
     assert "ssrf_proxy.py" in dockerfile
     assert "EXPOSE 9222 9223 9224" in dockerfile
     assert "source.count(anchor) == 1" in dockerfile
+    assert "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in dockerfile
+
+
+def test_start_script_installs_signal_trap_before_readiness_waits():
+    """준비 확인 중 SIGTERM이 와도 기동한 자식을 종료해야 한다."""
+    from pathlib import Path
+
+    script = (Path(__file__).resolve().parents[1] / "start-both.sh").read_text(encoding="utf-8")
+    assert script.index("trap terminate TERM INT") < script.index("for _ in $(seq 1 \"$READY_TIMEOUT\"); do")
+    assert '"${CLOAK_PID:-}"' in script
+    assert '"${API_PID:-}"' in script
+    assert '"${PROXY_PID:-}"' in script

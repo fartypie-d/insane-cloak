@@ -16,8 +16,18 @@ READY_TIMEOUT="${CLOAKSERVE_READY_TIMEOUT:-300}"
 
 log() { printf '%s [start-both] %s\n' "$(date -u '+%H:%M:%S')" "$*" >&2; }
 
+terminate() {
+  local pid
+  for pid in "${CLOAK_PID:-}" "${API_PID:-}" "${PROXY_PID:-}"; do
+    if [[ -n "$pid" ]]; then
+      kill "$pid" 2>/dev/null
+    fi
+  done
+}
+
 python3 /srv/ssrf_proxy.py &
 PROXY_PID=$!
+trap terminate TERM INT
 for _ in $(seq 1 "$READY_TIMEOUT"); do
   if python3 -c "import socket; socket.create_connection(('127.0.0.1', ${PROXY_PORT}), timeout=1).close()" 2>/dev/null; then
     log "SSRF 가드 프록시 준비 완료 (127.0.0.1:$PROXY_PORT)"
@@ -49,17 +59,21 @@ for _ in $(seq 1 "$READY_TIMEOUT"); do
   fi
   if ! kill -0 "$CLOAK_PID" 2>/dev/null; then
     log "cloakserve 기동 실패 — 컨테이너를 내린다"
-    exit 1
+    wait "$CLOAK_PID"
+    exit $?
   fi
   sleep 1
 done
+if ! python3 -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:${CDP_PORT}/json/version',timeout=2)" 2>/dev/null; then
+  log "cloakserve 준비 시간 초과 — 컨테이너를 내린다"
+  kill "$CLOAK_PID" 2>/dev/null
+  wait "$CLOAK_PID"
+  exit $?
+fi
 
 python3 /srv/server.py &
 API_PID=$!
 log "insane-api 기동 (:$API_PORT)"
-
-terminate() { kill "$CLOAK_PID" "$API_PID" "$PROXY_PID" 2>/dev/null; }
-trap terminate TERM INT
 
 wait -n "$CLOAK_PID" "$API_PID" "$PROXY_PID"
 STATUS=$?

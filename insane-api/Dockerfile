@@ -30,7 +30,7 @@ WORKDIR /srv
 COPY vendor/ /srv/
 COPY cloak_executor.py cdp_bridge.py server.py mcp_server.py session.py ssrf_proxy.py /srv/
 COPY start-both.sh /usr/local/bin/start-both.sh
-RUN python3 -c 'from pathlib import Path; path = Path("/usr/local/bin/cloakserve"); source = path.read_text(); anchor = "    \"--disable-popup-blocking\",\n"; assert source.count(anchor) == 1, "cloakserve BASE_CHROME_ARGS 앵커는 정확히 하나여야 합니다"; path.write_text(source.replace(anchor, anchor + "    \"--proxy-bypass-list=<-loopback>\",\n", 1))' \
+RUN python3 -c 'from pathlib import Path; path = Path("/usr/local/bin/cloakserve"); source = path.read_text(); anchor = "    \"--disable-popup-blocking\",\n"; assert source.count(anchor) == 1, "cloakserve BASE_CHROME_ARGS 앵커는 정확히 하나여야 합니다"; path.write_text(source.replace(anchor, anchor + "    \"--proxy-bypass-list=<-loopback>\",\n    \"--force-webrtc-ip-handling-policy=disable_non_proxied_udp\",\n", 1))' \
     && chmod +x /usr/local/bin/start-both.sh
 
 # INSANE_CDP_URL 이 같은 컨테이너를 가리킨다 — 별도 브라우저 컨테이너가 없다.

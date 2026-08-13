@@ -26,6 +26,14 @@ MAX_CONNECTIONS: Final = int(os.environ.get("INSANE_SSRF_PROXY_MAX_CONNECTIONS",
 LOG_INTERVAL_SECONDS: Final = float(os.environ.get("INSANE_SSRF_PROXY_LOG_INTERVAL", "5"))
 BUFFER_SIZE: Final = 65_536
 RATE_LIMIT_KEY_LIMIT: Final = 1_024
+ACCEPT_BACKOFF_INITIAL_SECONDS: Final = 0.01
+ACCEPT_BACKOFF_MAX_SECONDS: Final = 1.0
+_IPV4_EMBEDDED_BLOCKED_NETWORKS: Final = (
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+    ipaddress.ip_network("::/96"),
+    ipaddress.ip_network("2002::/16"),
+)
 
 
 class TargetBlockedError(Exception):
@@ -73,19 +81,20 @@ def _resolve_addresses(host: str, port: int):
     """libc DNS 호출을 유한 대기하고 포화 시에도 fail-closed 처리한다."""
     if not _DNS_SLOTS.acquire(blocking=False):
         raise TargetBlockedError("DNS 해석 작업 상한 초과")
-    future = _DNS_WORKERS.submit(
-        socket.getaddrinfo, host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP
-    )
     try:
-        result = future.result(timeout=DNS_RESOLUTION_TIMEOUT_SECONDS)
+        future = _DNS_WORKERS.submit(
+            socket.getaddrinfo, host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP
+        )
+    except BaseException:
         _DNS_SLOTS.release()
-        return result
+        raise
+    # 모든 완료 경로에서 정확히 한 번 반환한다. timeout 뒤 libc 작업이 남아도 슬롯은 완료 시에만 해제된다.
+    future.add_done_callback(lambda _: _DNS_SLOTS.release())
+    try:
+        return future.result(timeout=DNS_RESOLUTION_TIMEOUT_SECONDS)
     except FuturesTimeoutError as exc:
-        # libc 호출은 취소되지 않는다. 완료될 때만 슬롯을 돌려줘 대기열 무한 축적도 막는다.
-        future.add_done_callback(lambda _: _DNS_SLOTS.release())
         raise TargetBlockedError("DNS 해석 시간 초과") from exc
     except (OSError, ValueError) as exc:
-        _DNS_SLOTS.release()
         raise TargetBlockedError(f"DNS 해석 실패: {type(exc).__name__}") from exc
 
 
@@ -114,7 +123,7 @@ def resolve_target(host: str, port: int) -> list[tuple[int, tuple[str, int] | tu
             parsed_ip = ipaddress.ip_address(ip)
         except ValueError as exc:
             raise TargetBlockedError("DNS 해석 결과가 IP 주소가 아닙니다") from exc
-        if not parsed_ip.is_global:
+        if _is_blocked_ip(parsed_ip):
             raise TargetBlockedError(f"내부 주소 차단: {ip}")
         ip_allowed, ip_reason = safety.classify_url(_target_url(ip, port), allow_private=False)
         if not ip_allowed:
@@ -126,6 +135,16 @@ def resolve_target(host: str, port: int) -> list[tuple[int, tuple[str, int] | tu
     if not targets:
         raise TargetBlockedError("연결 가능한 공개 주소가 없습니다")
     return targets
+
+
+def _is_blocked_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """인터프리터별 is_global 차이를 보완해 임베딩·멀티캐스트 주소를 선차단한다."""
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return _is_blocked_ip(address.ipv4_mapped)
+        if any(address in network for network in _IPV4_EMBEDDED_BLOCKED_NETWORKS):
+            return True
+    return address.is_multicast or not address.is_global
 
 
 def _recv_exact(client: socket.socket, count: int) -> bytes:
@@ -229,15 +248,20 @@ def serve(listener: socket.socket | None = None, stop_event: threading.Event | N
         with ThreadPoolExecutor(max_workers=MAX_CONNECTIONS) as workers:
             LOG.info("SSRF SOCKS5 가드 기동: %s:%s, 동시 연결 상한=%s", HOST, PORT, MAX_CONNECTIONS)
             slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+            accept_backoff = ACCEPT_BACKOFF_INITIAL_SECONDS
             while stop_event is None or not stop_event.is_set():
                 client: socket.socket | None = None
                 try:
                     client, address = listener.accept()
                 except socket.timeout:
+                    accept_backoff = ACCEPT_BACKOFF_INITIAL_SECONDS
                     continue
                 except OSError as exc:
                     BLOCK_LOG.warning("accept", "SOCKS accept 실패, 계속 대기: %s", exc)
+                    time.sleep(accept_backoff)
+                    accept_backoff = min(accept_backoff * 2, ACCEPT_BACKOFF_MAX_SECONDS)
                     continue
+                accept_backoff = ACCEPT_BACKOFF_INITIAL_SECONDS
                 if not slots.acquire(blocking=False):
                     BLOCK_LOG.warning("capacity", "SOCKS 연결 상한 초과로 즉시 거부: %s", address)
                     client.close()
