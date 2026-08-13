@@ -7,7 +7,9 @@
 #
 # 이 스크립트는 베이스 이미지의 /entrypoint.sh 가 Xvfb + openbox 를 띄운 뒤
 # `exec "$@"` 로 실행한다. 따라서 X 서버는 이미 준비된 상태다.
-set -euo pipefail
+# 백그라운드 작업의 실패는 wait와 명시적 분기로 수집한다. 정리 중 이미 종료한 PID의
+# kill 실패가 이후 형제 프로세스 정리와 원래 종료 코드를 가로막지 않도록 -e는 쓰지 않는다.
+set -uo pipefail
 
 CDP_PORT="${CLOAKSERVE_PORT:-9222}"
 API_PORT="${INSANE_API_PORT:-9223}"
@@ -16,6 +18,12 @@ MCP_PORT="${INSANE_MCP_PORT:-9224}"
 READY_TIMEOUT="${CLOAKSERVE_READY_TIMEOUT:-300}"
 
 log() { printf '%s [start-both] %s\n' "$(date -u '+%H:%M:%S')" "$*" >&2; }
+
+# 유효한 HTTP 응답이면 상태 코드와 무관하게 준비된 것으로 본다. MCP의 세션 없는 POST는
+# 정상적으로 4xx를 반환할 수 있다.
+mcp_ready() {
+  python3 -c "import urllib.request as u;p=type('P',(u.HTTPErrorProcessor,),{'http_response':lambda s,r,x:x,'https_response':lambda s,r,x:x})();u.build_opener(p).open(u.Request('http://127.0.0.1:${MCP_PORT}/mcp',data=b'{}',headers={'Content-Type':'application/json','Accept':'application/json, text/event-stream'}),timeout=1)" 2>/dev/null
+}
 
 terminate() {
   local pid
@@ -79,8 +87,7 @@ log "insane-api 기동 (:$API_PORT)"
 python3 /srv/mcp_server.py &
 MCP_PID=$!
 for _ in $(seq 1 "$READY_TIMEOUT"); do
-  # MCP는 GET 헬스 엔드포인트를 제공하지 않는다. 리스너 TCP 연결로 전송 계층 준비를 확인한다.
-  if python3 -c "import socket; socket.create_connection(('127.0.0.1', ${MCP_PORT}), timeout=1).close()" 2>/dev/null; then
+  if mcp_ready; then
     log "MCP 준비 완료 (127.0.0.1:$MCP_PORT)"
     break
   fi
@@ -91,7 +98,7 @@ for _ in $(seq 1 "$READY_TIMEOUT"); do
   fi
   sleep 1
 done
-if ! python3 -c "import socket; socket.create_connection(('127.0.0.1', ${MCP_PORT}), timeout=1).close()" 2>/dev/null; then
+if ! mcp_ready; then
   log "MCP 준비 시간 초과 — 컨테이너를 내린다"
   kill "$MCP_PID" 2>/dev/null
   wait "$MCP_PID"

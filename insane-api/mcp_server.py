@@ -122,7 +122,12 @@ SCROLL_DESCRIPTION = (
 
 
 def transport_security_settings() -> TransportSecuritySettings:
-    """루프백 HTTP 전송에 Origin/DNS 리바인딩 가드를 명시적으로 켠다."""
+    """브라우저 JS의 Origin/DNS 리바인딩을 막는 루프백 전송 가드를 켠다.
+
+    Host는 TCP 발신지가 아닌 클라이언트가 보낸 문자열이므로, Origin을 생략하고 허가된
+    Host를 위조할 수 있는 비브라우저·같은 브리지 컨테이너 호출자에게는 방어선이 아니다.
+    이 가드는 그 호출자를 인증하거나 격리하지 않으며, 해당 경계는 네트워크 구성에 맡긴다.
+    """
     return TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=[f"127.0.0.1:{PORT}", f"localhost:{PORT}"],
