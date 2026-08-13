@@ -29,6 +29,49 @@ docker compose up -d
 | `127.0.0.1:9222` | CloakBrowser 스텔스 Chromium, 헤디드, raw CDP |
 | `127.0.0.1:9223` | insane-search 우회 파이프라인의 HTTP 서비스 |
 
+## 빠른 사용법
+
+컨테이너를 띄웠으면(위 3줄) 바로 이렇게 쓴다. **대부분의 경우 1번이 정답이다.**
+
+```bash
+# 0) 살아 있는지 확인
+curl -s http://127.0.0.1:9223/health          # {"ok": true, ...}
+
+# 1) CLI — 가장 쉬운 경로. 내용만 필요하면 이것으로 끝난다
+bin/insane-fetch https://example.com
+bin/insane-fetch https://example.com -s h1    # -s 셀렉터가 보이면 성공으로 친다
+
+# 2) HTTP API — 스크립트·다른 컨테이너에서
+curl -s "http://127.0.0.1:9223/fetch?url=https://example.com&selector=h1"
+```
+
+셀렉터(`-s`/`&selector=`)를 주는 걸 권한다. 그게 있어야 파이프라인이 "제대로 된 내용을
+받았는지"를 판정하고, 실패 시 다음 단계로 에스컬레이션한다.
+
+### 에이전트에게 시킬 때 (Claude Code·opencode 등)
+
+에이전트는 기본적으로 **`:9222` 에 직접 붙으려 한다.** 그 경로는 warmup·재시도·검증이
+빠져 있어 WAF 에 막힌다 — 실제로 그렇게 막힌 사례가 있다(§3 경고 참조).
+아래를 프로젝트 `CLAUDE.md`/`AGENTS.md` 에 복붙해 두면 그 사고를 막을 수 있다:
+
+```markdown
+## 브라우저·웹 접근 규칙
+
+웹 페이지 내용이 필요하면 **`127.0.0.1:9223` 우회 API 를 최우선으로** 쓸 것:
+  curl -s "http://127.0.0.1:9223/fetch?url=<URL>&selector=<CSS>"
+또는 CLI: `bin/insane-fetch <URL> -s <CSS>`
+
+**`127.0.0.1:9222` raw CDP 로 직접 navigate 하지 말 것** — warmup hop·재시도·
+셀렉터 검증·인간형 입력이 빠져 안티봇(Akamai·Cloudflare)에 차단된다.
+raw CDP 는 폼 조작·다단계 흐름·디버깅처럼 **직접 상호작용이 필요할 때만** 쓰고,
+그때도 `cloakbrowser.human.patch_browser()` 를 반드시 함께 건다.
+
+로그인 벽·페이월은 뚫지 말 것 — "authentication required" 로 보고하고 멈춘다.
+```
+
+브라우저를 **직접 조작**해야 하는 에이전트라면 chrome-devtools-mcp 를 물린다
+([§4 MCP](#4-mcp--에이전트-하네스에서-바로-쓰기)).
+
 ## 구성
 
 ```
@@ -179,15 +222,37 @@ docker network connect chrome-cdp_default <your-container>
 
 ## 3. Raw CDP — 자체 자동화
 
-어떤 Playwright/Puppeteer 클라이언트든 공용 브라우저를 구동할 수 있다:
+> **먼저 읽을 것 — 이 경로는 기본값이 아니다.** 페이지 *내용*이 필요할 뿐이라면
+> [§1 `insane-fetch`](#1-insane-fetch--쉬운-경로) 나 [§2 HTTP API](#2-http-api--스크립트에이전트용) 를 쓸 것.
+> raw CDP 로 직접 `goto()` 하면 warmup hop·재시도·셀렉터 검증·인간형 입력이 **전부 빠진다**.
+> 브라우저 지문은 스텔스인데 **행동이 스텔스가 아니게** 되어, 실측상 그대로 WAF 에 막혔다
+> (2026-08 쿠팡 접근 시 Akamai 차단 — 지문 위장은 정상 적용된 상태였다).
+> 이 절은 **직접 상호작용이 필요한 경우**(폼 조작·다단계 흐름·디버깅)를 위한 것이다.
+
+어떤 Playwright/Puppeteer 클라이언트든 공용 브라우저를 구동할 수 있다.
+**스텔스 지문은 서버 쪽(컨테이너 안 CloakBrowser Chromium)에 이미 적용돼 있으므로
+연결에 특별한 import 가 필요 없다.** 다만 **인간형 입력은 클라이언트측 패치**라,
+클릭·타이핑을 할 거면 `patch_browser` 를 함께 걸어야 한다:
 
 ```python
 from playwright.sync_api import sync_playwright
+from cloakbrowser.human import resolve_config, patch_browser
+
 with sync_playwright() as pw:
-    browser = pw.chromium.connect_over_cdp("http://127.0.0.1:9222")
+    # 지문·UA·webdriver 위장은 이 브라우저에 이미 걸려 있다 (서버측)
+    browser = pw.chromium.connect_over_cdp("http://127.0.0.1:9222?fingerprint=123")
+
+    # 인간형 입력은 클라이언트측 패치 — launch(humanize=True) 가 내부에서 하는 일
+    patch_browser(browser, resolve_config("default", None))
+
     page = browser.contexts[0].new_page()
     page.goto("https://example.com")
+    page.click("a")      # 이제 곡선 mousemove·isTrusted:true 를 탄다
 ```
+
+`cloakbrowser` 는 컨테이너 이미지 안에 있다. 호스트에서 이 코드를 돌리려면
+`pip install cloakbrowser` 가 필요하고, 그게 싫으면 §1·§2 를 쓰면 된다
+(호스트에 런타임 의존성을 두지 않는 것이 이 프로젝트의 기본 방침이다).
 
 `cloakserve` 는 fingerprint 로 멀티플렉싱한다: `http://127.0.0.1:9222?fingerprint=123`
 은 다른 호출자와 격리된 브라우저 정체성을 준다. `&timezone=`·`&locale=` 도 받는다.
@@ -207,19 +272,21 @@ with sync_playwright() as pw:
 기본값(`0`, 비활성)이 더 나쁘다: 아무것도 회수되지 않는다. 실측: 2주 가동에 Chrome
 프로세스 86개·8.4GB.
 
-### 인간형 상호작용도 CDP 로 동작한다
+### 인간형 상호작용이 왜 별도 패치인가
 
-CloakBrowser 의 인간화는 Playwright 객체의 클라이언트측 패치라, `launch(humanize=True)`
-를 CDP 연결에서 두 줄로 재현할 수 있다:
+**스텔스에는 두 층이 있고, 사는 곳이 다르다:**
 
-```python
-from cloakbrowser.human import resolve_config, patch_browser
-browser = pw.chromium.connect_over_cdp("http://127.0.0.1:9222?fingerprint=123")
-patch_browser(browser, resolve_config("default", None))   # launch() 가 내부에서 하는 일
-```
+| 층 | 어디에 있나 | 어떻게 얻나 |
+|---|---|---|
+| 지문 위장 (UA·WebGL·`navigator.webdriver`) | **서버측** — 컨테이너 안 Chromium | 그냥 `:9222` 에 붙으면 적용돼 있다 |
+| 인간형 입력 (곡선 mousemove·타이핑 지터) | **클라이언트측** — Playwright 객체 패치 | `patch_browser()` 를 직접 걸어야 한다 |
 
-이후 `page.click()`·`page.type()` 은 인간형 구현을 탄다. 실측: 클릭 1회에 곡선 경로를
-따르는 mousemove 285개, 정중앙 아닌 착지, `isTrusted: true`, 타이핑 간격 63–142ms.
+그래서 위 예제가 `connect_over_cdp` 만으로 끝나지 않는다. 패치를 빠뜨리면 지문은 완벽한데
+마우스가 순간이동하고 타이핑이 0ms 간격이 된다 — **이게 잡히는 지점이다.**
+
+실측 (`patch_browser` 적용 후): 클릭 1회에 곡선 경로를 따르는 mousemove 285개,
+정중앙 아닌 착지, `isTrusted: true`, 타이핑 간격 63–142ms.
+비동기 API 를 쓴다면 `patch_browser_async` 가 같은 값을 낸다 (실측 mousemove 394개).
 
 ### 컨테이너 안에서 `cloakserve` 를 직접 실행하지 말 것
 
