@@ -19,24 +19,19 @@ FROM cloakhq/cloakbrowser:0.5.7
 #   yt-dlp         → 미디어 추출 (Phase 0)
 #   beautifulsoup4 → 셀렉터 검증. 없으면 모든 verdict 가 `bs4_missing` 으로 저하된다
 #   pypdf          → PDF 콘텐츠 구제 (`pypdf_missing`)
-#   mcp            → MCP SDK (Phase 2)
-RUN pip install --no-cache-dir --root-user-action=ignore \
-        "curl_cffi==0.15.0" \
-        "PyYAML==6.0.3" \
-        "yt-dlp==2026.7.4" \
-        "beautifulsoup4==4.15.0" \
-        "pypdf==6.14.2" \
-        "pytest==8.3.5" \
-        "mcp==2.0.0"
+#   mcp            → MCP SDK (Phase 2). 전이 의존성도 requirements.txt에 고정한다.
+COPY requirements.txt /srv/requirements.txt
+RUN pip install --no-cache-dir --root-user-action=ignore -r /srv/requirements.txt
 
 WORKDIR /srv
 
 # vendor/ 는 업스트림 MIT 엔진의 무수정 복사본이다. CDP 전환은 cdp_bridge.py 의
 # 임포트 시점 몽키패치로만 이뤄지므로 이 트리는 `cp` 로 재동기화할 수 있다.
 COPY vendor/ /srv/
-COPY cloak_executor.py cdp_bridge.py server.py /srv/
+COPY cloak_executor.py cdp_bridge.py server.py mcp_server.py session.py ssrf_proxy.py /srv/
 COPY start-both.sh /usr/local/bin/start-both.sh
-RUN chmod +x /usr/local/bin/start-both.sh
+RUN python3 -c 'from pathlib import Path; path = Path("/usr/local/bin/cloakserve"); source = path.read_text(); anchor = "    \"--disable-popup-blocking\",\n"; assert source.count(anchor) == 1, "cloakserve BASE_CHROME_ARGS 앵커는 정확히 하나여야 합니다"; path.write_text(source.replace(anchor, anchor + "    \"--proxy-bypass-list=<-loopback>\",\n    \"--force-webrtc-ip-handling-policy=disable_non_proxied_udp\",\n", 1))' \
+    && chmod +x /usr/local/bin/start-both.sh
 
 # INSANE_CDP_URL 이 같은 컨테이너를 가리킨다 — 별도 브라우저 컨테이너가 없다.
 ENV PYTHONPATH=/srv \
@@ -44,6 +39,6 @@ ENV PYTHONPATH=/srv \
     INSANE_API_PORT=9223 \
     INSANE_CDP_URL=http://127.0.0.1:9222
 
-EXPOSE 9222 9223
+EXPOSE 9222 9223 9224
 
 CMD ["/usr/local/bin/start-both.sh"]

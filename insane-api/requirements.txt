@@ -1,0 +1,88 @@
+# 엔진 런타임 의존성. 업스트림의 최초 사용 시 지연 설치를 막아 콜드 스타트마다
+# 발생하는 pip 다운로드를 제거하고, 재빌드 시 의존성 드리프트를 방지한다.
+# curl_cffi → TLS/JA3 위장 (Phase 2)
+curl_cffi==0.15.0
+# PyYAML → WAF 프로파일 정의
+PyYAML==6.0.3
+# yt-dlp → 미디어 추출 (Phase 0)
+yt-dlp==2026.7.4
+# beautifulsoup4 → 셀렉터 검증. 없으면 모든 verdict가 `bs4_missing`으로 저하된다.
+beautifulsoup4==4.15.0
+# pypdf → PDF 콘텐츠 구제 (`pypdf_missing`)
+pypdf==6.14.2
+# pytest → 이미지 내부 API 회귀 검증
+pytest==8.3.5
+# mcp 및 아래 전이 의존성 → 무인증 MCP 실행 경로의 공급망 드리프트 방지
+mcp==2.0.0
+# annotated-types → Pydantic 타입 메타데이터 검증
+annotated-types==0.8.0
+# anyio → Starlette 비동기 동시성 계층
+anyio==4.14.2
+# attrs → jsonschema 검증 모델
+attrs==26.1.0
+# certifi → curl_cffi·MCP HTTP TLS CA 번들
+certifi==2026.7.22
+# cffi → curl_cffi·cryptography 네이티브 바인딩
+cffi==2.1.1
+# click → MCP 명령행 진입점
+click==8.4.2
+# cryptography → PyJWT 암호 백엔드
+cryptography==50.0.0
+# h11 → uvicorn HTTP/1.1 프로토콜 처리
+h11==0.16.0
+# idna → MCP HTTP TLS 호스트명 처리
+idna==3.18
+# iniconfig → pytest 설정 파싱
+iniconfig==2.3.0
+# httpcore2 → MCP HTTP 전송의 저수준 연결 처리
+httpcore2==2.10.0
+# httpx2 → MCP HTTP 클라이언트 전송
+httpx2==2.10.0
+# jsonschema → MCP 메시지 스키마 검증
+jsonschema==4.26.0
+# jsonschema-specifications → JSON Schema 표준 정의
+jsonschema-specifications==2025.9.1
+# mcp-types → MCP 프로토콜 타입 정의
+mcp-types==2.0.0
+# markdown-it-py → rich Markdown 렌더링
+markdown-it-py==4.2.0
+# mdurl → markdown-it-py URL 처리
+mdurl==0.1.2
+# opentelemetry-api → MCP 요청 계측 인터페이스
+opentelemetry-api==1.44.0
+# packaging → pytest 버전·요구사항 비교
+packaging==26.3
+# pluggy → pytest 플러그인 관리
+pluggy==1.6.0
+# pycparser → cffi C 선언 파싱
+pycparser==3.0
+# Pygments → rich 코드 강조
+Pygments==2.20.0
+# pydantic → MCP 요청·응답 모델 검증
+pydantic==2.13.4
+# pydantic_core → Pydantic 모델의 검증 런타임
+pydantic_core==2.46.4
+# PyJWT → MCP 인증 토큰 처리 경로의 런타임 의존성
+PyJWT==2.13.0
+# python-multipart → MCP HTTP 폼·멀티파트 요청 처리
+python-multipart==0.0.32
+# referencing → JSON Schema 참조 해석
+referencing==0.37.0
+# rpds-py → JSON Schema 참조 자료구조
+rpds-py==2026.6.3
+# rich → MCP 명령행 진단 출력
+rich==15.0.0
+# soupsieve → beautifulsoup4 CSS 셀렉터 처리
+soupsieve==2.9.2
+# sse-starlette → MCP 서버 전송 이벤트 응답
+sse-starlette==3.4.8
+# starlette → MCP ASGI 서버 계층
+starlette==1.6.0
+# truststore → MCP HTTP TLS 신뢰 저장소 접근
+truststore==0.10.4
+# typing-inspection → Pydantic 타입 어노테이션 해석
+typing-inspection==0.4.3
+# typing_extensions → Pydantic·PyJWT 호환 타입 어노테이션
+typing_extensions==4.16.0
+# uvicorn → MCP ASGI 서버 실행
+uvicorn==0.52.1
