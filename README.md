@@ -90,6 +90,16 @@ curl -s "http://127.0.0.1:9223/fetch?url=https://example.com&selector=h1" | jq .
 
 각 도구 설명에 "raw CDP 로 직접 navigate 하지 말 것" 라우팅 규칙이 박혀 있다.
 
+**이 저장소 밖 — 호스트의 다른 프로젝트에서도 쓰려면** 한 번만 user 스코프로 등록한다.
+컨테이너는 호스트 전역에 떠 있으므로(`127.0.0.1:9224`) 디렉터리와 무관하게 붙는다:
+
+```bash
+claude mcp add --scope user --transport http cloak http://127.0.0.1:9224/mcp
+```
+
+커밋된 `.mcp.json`(project 스코프)은 그대로 둔다 — 저장소만 클론한 사람을 위한 것이고,
+스코프 우선순위가 local > project > user 라 URL 이 같은 이 경우엔 충돌하지 않는다.
+
 ```bash
 # 스모크 — 붙었는지 확인
 curl -s -X POST http://127.0.0.1:9224/mcp \
