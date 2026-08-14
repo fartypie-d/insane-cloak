@@ -52,7 +52,12 @@ curl -s "http://127.0.0.1:9223/fetch?url=https://example.com&selector=h1"
 
 에이전트는 기본적으로 **`:9222` 에 직접 붙으려 한다.** 그 경로는 warmup·재시도·검증이
 빠져 있어 WAF 에 막힌다 — 실제로 그렇게 막힌 사례가 있다(§3 경고 참조).
-아래를 프로젝트 `CLAUDE.md`/`AGENTS.md` 에 복붙해 두면 그 사고를 막을 수 있다:
+
+**MCP 를 읽는 하네스라면 아무것도 할 필요가 없다** — 저장소에 `.mcp.json` 이 들어 있어
+`git clone` + `docker compose up -d` 만으로 `cloak` 서버(`:9224`)가 붙고, 각 도구 설명이
+"raw CDP 로 직접 navigate 하지 말 것" 규칙을 직접 싣는다([§4 MCP](#4-mcp--에이전트-하네스에서-바로-쓰기)).
+
+MCP 를 안 쓰는 하네스·스크립트라면 아래를 프로젝트 `CLAUDE.md`/`AGENTS.md` 에 복붙해 둔다:
 
 ```markdown
 ## 브라우저·웹 접근 규칙
@@ -69,7 +74,8 @@ raw CDP 는 폼 조작·다단계 흐름·디버깅처럼 **직접 상호작용�
 로그인 벽·페이월은 뚫지 말 것 — "authentication required" 로 보고하고 멈춘다.
 ```
 
-브라우저를 **직접 조작**해야 하는 에이전트라면 chrome-devtools-mcp 를 물린다
+브라우저를 **직접 조작**해야 하는 에이전트는 `:9224` 의 `cloak_goto`·`cloak_click` 계열을 쓴다.
+성능 계측·네트워크 심층 디버깅이 목적이면 chrome-devtools-mcp 를 `:9222` 에 물린다
 ([§4 MCP](#4-mcp--에이전트-하네스에서-바로-쓰기)).
 
 ## 구성
@@ -295,19 +301,55 @@ with sync_playwright() as pw:
 
 ## 4. MCP — 에이전트 하네스에서 바로 쓰기
 
-[chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) 를 이 컨테이너의
-CDP 에 물리면, Claude Code 같은 에이전트 하네스가 **브라우저를 직접 조작**한다.
-프로젝트 루트에 `.mcp.json`:
+MCP 는 **두 갈래**다. 기본은 이 컨테이너가 직접 서빙하는 `cloak`(`:9224`)이고,
+성능·네트워크 심층 디버깅이 필요할 때만 chrome-devtools-mcp 를 `:9222` 에 추가로 물린다.
+
+### 4-1. `cloak` (`:9224`) — 기본. 설정할 것이 없다
+
+저장소 루트의 `.mcp.json` 이 **커밋되어 있다.** `git clone` + `docker compose up -d` 만 하면
+MCP 를 읽는 하네스(Claude Code 등)가 세션 시작 시 자동으로 붙는다 — node·npx·`claude mcp add`
+가 전부 불필요하다. 컨테이너가 HTTP 로 직접 서빙하기 때문이다.
 
 ```json
 {
   "mcpServers": {
-    "chrome-devtools": {
-      "command": "npx",
-      "args": ["-y", "chrome-devtools-mcp@latest", "--browserUrl", "http://127.0.0.1:9222"]
-    }
+    "cloak": { "type": "http", "url": "http://127.0.0.1:9224/mcp" }
   }
 }
+```
+
+도구는 10종이다:
+
+| 도구 | 용도 |
+|---|---|
+| `cloak_fetch` | **페이지 내용을 가져올 때 최우선.** 에스컬레이션 파이프라인을 그대로 탄다 |
+| `cloak_session_new` · `cloak_session_end` · `cloak_sessions` | 다단계 흐름용 브라우저 세션 수명 관리 |
+| `cloak_goto` · `cloak_click` · `cloak_type` · `cloak_scroll` | 인간형 입력이 걸린 페이지 조작 |
+| `cloak_text` · `cloak_shot` | 현재 페이지에서 텍스트·스크린샷 추출 |
+
+각 도구 설명이 **언제 쓰지 말아야 하는지까지** 싣는다 — 모델이 `:9222` raw CDP 로 새지 않도록
+라우팅 규칙을 도구 자체에 박아 뒀다. 세션 프로필은 **서버가 파생한다**(클라이언트가 고를 수
+없다) — 무인증 포트에서 프로필을 지정할 수 있으면 타인 세션 탈취가 되기 때문이다.
+
+```bash
+# 스모크 — 붙었는지 확인
+curl -s -X POST http://127.0.0.1:9224/mcp \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}'
+```
+
+`:9224` 도 **무인증**이다. `:9222`·`:9223` 과 같은 등급으로 다루고 `127.0.0.1` 바인딩을 유지할 것.
+전송 계층에는 Host/Origin 가드(DNS 리바인딩 방어)·세션 수 상한·유휴 회수가 걸려 있다.
+
+### 4-2. chrome-devtools-mcp (`:9222`) — 계측·디버깅용 선택지
+
+[chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) 를 이 컨테이너의
+CDP 에 물리면 성능 트레이스·네트워크 로그·콘솔 같은 **심층 디버깅** 표면이 열린다.
+node·npx 가 필요하므로 커밋된 `.mcp.json` 에는 넣지 않았다 — 쓰려면 직접 추가한다:
+
+```bash
+claude mcp add --scope local chrome-devtools -- \
+  npx -y chrome-devtools-mcp@latest --browserUrl http://127.0.0.1:9222
 ```
 
 `--browserUrl` 로 **이미 도는 스텔스 Chromium 에 붙는다** — MCP 서버가 자기 브라우저를 새로
@@ -317,8 +359,8 @@ CDP 에 물리면, Claude Code 같은 에이전트 하네스가 **브라우저�
 
 호출자별로 브라우저 정체성을 격리하려면 fingerprint 를 붙인다:
 
-```json
-"args": ["-y", "chrome-devtools-mcp@latest", "--browserUrl", "http://127.0.0.1:9222?fingerprint=agent1"]
+```
+--browserUrl http://127.0.0.1:9222?fingerprint=agent1
 ```
 
 > 위 [스텔스 지문 실측](#구성) 이미지도 이 경로로 측정·촬영한 것이다 — MCP 로 페이지를 열고,
