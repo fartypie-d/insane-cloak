@@ -2,12 +2,13 @@
 
 > **헤드리스 서버에 진짜 브라우저를 놓는다.** X 디스플레이·GPU·per-user Chrome 설치가 없는
 > 개발 서버를 위한 단일 컨테이너다. 브라우저는 컨테이너 자체 Xvfb 위에서 **헤디드로** 돈다
-> (헤드리스 아님 — 안티봇 시스템이 헤디드를 요구하기 때문). 한 컨테이너가 raw CDP 와
-> 우회 fetch API 를 동시에 서빙하고, **어떤 사용자·도구든** 붙어 쓴다.
+> (헤드리스 아님 — 안티봇 시스템이 헤디드를 요구하기 때문). 한 컨테이너가 raw CDP·우회 fetch
+> API·MCP 서버를 동시에 서빙하고, **어떤 사용자·도구든** 붙어 쓴다.
 
 ![license](https://img.shields.io/badge/license-MIT-green)
 ![platform](https://img.shields.io/badge/platform-Linux%20%7C%20Docker-blue)
 ![chromium](https://img.shields.io/badge/Chromium-146-orange)
+![mcp](https://img.shields.io/badge/MCP-streamable%20HTTP-8A2BE2)
 ![bind](https://img.shields.io/badge/bind-127.0.0.1%20only-critical)
 
 ```bash
@@ -16,18 +17,23 @@ cd insane-cloak
 
 bash insane-api/vendor/sync-vendor.sh    # 업스트림 MIT 엔진을 핀 커밋에서 가져온다 (빌드 전 1회)
 docker compose up -d
-# 127.0.0.1:9222  raw CDP · 127.0.0.1:9223  우회 fetch API
+# 127.0.0.1:9222  raw CDP · :9223  우회 fetch API · :9224  MCP
 ```
+
+**에이전트 하네스(Claude Code 등)를 쓴다면 이걸로 끝이다.** 저장소에 `.mcp.json` 이 들어 있어
+클론 + `up -d` 만으로 `cloak` MCP 서버가 붙는다 — 설치할 것도, 등록할 것도 없다
+([§4](#4-mcp--에이전트-하네스에서-바로-쓰기)).
 
 **단독으로도, 서브모듈로도 쓴다.** 이 저장소는 그 자체로 완결적이다. 오케스트레이션
 워크플로우([dev-orchestrate-kit](https://github.com/fartypie-d/dev-orchestrate-kit))는
 이 저장소를 `containers/browser` 서브모듈로 참조하지만, 키트 없이 이 디렉터리에서 바로
 `docker compose up -d` 해도 동작한다.
 
-| 포트 (localhost 전용) | 내용 |
-|---|---|
-| `127.0.0.1:9222` | CloakBrowser 스텔스 Chromium, 헤디드, raw CDP |
-| `127.0.0.1:9223` | insane-search 우회 파이프라인의 HTTP 서비스 |
+| 포트 (localhost 전용) | 내용 | 누구를 위한 것인가 |
+|---|---|---|
+| `127.0.0.1:9222` | CloakBrowser 스텔스 Chromium, 헤디드, raw CDP | 자체 Playwright/Puppeteer 자동화·계측 |
+| `127.0.0.1:9223` | insane-search 우회 파이프라인의 HTTP 서비스 | CLI·스크립트·다른 컨테이너 |
+| `127.0.0.1:9224` | MCP 서버 (streamable HTTP, 도구 10종) | 에이전트 하네스 — **기본 경로** |
 
 ## 빠른 사용법
 
@@ -43,6 +49,9 @@ bin/insane-fetch https://example.com -s h1    # -s 셀렉터가 보이면 성공
 
 # 2) HTTP API — 스크립트·다른 컨테이너에서
 curl -s "http://127.0.0.1:9223/fetch?url=https://example.com&selector=h1"
+
+# 3) MCP — 에이전트 하네스. 커맨드가 아니라 도구로 붙는다 (§4)
+#    cloak_fetch · cloak_goto/click/type/scroll · cloak_text/shot · 세션 3종
 ```
 
 셀렉터(`-s`/`&selector=`)를 주는 걸 권한다. 그게 있어야 파이프라인이 "제대로 된 내용을
@@ -81,17 +90,22 @@ raw CDP 는 폼 조작·다단계 흐름·디버깅처럼 **직접 상호작용�
 ## 구성
 
 ```
-bin/insane-fetch · 에이전트 · 스크립트
-        │
-        ▼
-  :9223  우회 fetch API (server.py)
+  에이전트 하네스                    bin/insane-fetch · 스크립트
+        │                                    │
+        │ MCP over HTTP                      │
+        ▼                                    │
+  :9224  MCP 서버 (mcp_server.py)            │
+        │   ├─ Host/Origin 가드 · 세션 수 상한 · 유휴 회수 (전송 계층)
+        │   ├─ 세션 프로필은 서버가 파생한다 — 클라이언트가 못 고른다
+        ▼                                    ▼
+  :9223  우회 fetch API (server.py)  ◀────────┘
         │   ├─ SSRF 가드 1차 — 사설·loopback·link-local·메타데이터 대상을 403 으로 거부
         ▼
   cloak_executor  +  cdp_bridge (임포트 시점 몽키패치)
         │   ├─ SSRF 가드 2차 — 브라우저 경로가 가드를 건너뛰지 못하게 한 번 더
         ▼
   :9222  raw CDP — 스텔스 Chromium, 헤디드, 컨테이너 자체 Xvfb
-        ▲
+        ▲       └─ MCP 세션 브라우저는 SSRF 가드 SOCKS5 프록시(ssrf_proxy.py) 뒤에 선다
         └── Playwright · Puppeteer · chrome-devtools MCP 는 여기에 직접 붙는다
 ```
 
@@ -173,9 +187,17 @@ noVNC 포트도 127.0.0.1 전용이다 — 화면에 로그인 세션이 그대�
 ## 보안 — 무엇이든 바꾸기 전에 읽을 것
 
 **CDP 는 인증이 없다.** 포트 9222 에 닿을 수 있는 사람은 로컬 파일을 읽고, 임의
-JavaScript 를 실행하고, 이 호스트를 경유해 요청을 보낼 수 있다. 그래서 두 포트 모두
+JavaScript 를 실행하고, 이 호스트를 경유해 요청을 보낼 수 있다. 그래서 세 포트 모두
 `127.0.0.1` 에만 게시한다. 이 바인딩을 `0.0.0.0` 으로 바꾸거나 tailnet·터널 뒤에 두지
 말 것 — 공용 개발 서버가 원격 코드 실행 대상이 된다.
+
+**`:9224` MCP 도 무인증이다** — `:9222`·`:9223` 과 같은 등급으로 다룬다. 전송 계층에
+DNS 리바인딩·Origin 가드(위조 `Host` 는 `421`, 위조 `Origin` 은 `403`, **세션이 만들어지기
+전에** 거부한다)와 세션 수 상한(초과 시 `503` + `Retry-After`)·유휴 회수가 걸려 있지만,
+그것은 가용성 방어이지 인증이 아니다. 세션 브라우저 프로필은 **서버가 파생한다** — 클라이언트가
+지정할 수 있으면 무인증 포트에서 타인 세션 탈취가 되기 때문이다. 세션 Chrome 의 트래픽은
+SSRF 가드 SOCKS5 프록시(`ssrf_proxy.py`)를 지난다. 브라우저는 루프백을 프록시 우회하므로
+`--proxy-bypass-list=<-loopback>` 이 함께 걸려 있다 — **그 인자를 지우면 가드가 뚫린다.**
 
 `insane-api` 는 private·loopback·link-local·클라우드 메타데이터 대상을
 `403 blocked target` 으로 거부하며, 이는 의도적으로 요청 파라미터로 노출하지 **않는다**.
@@ -395,42 +417,56 @@ false, 리눅스 호스트에 윈도우 UA·D3D11 GPU 위장, `cdc_` 흔적 없�
 
 ## 테스트
 
-SSRF 이중 가드의 회귀 테스트가 들어 있다. 런타임 의존성이 이미지에만 있으므로
-**컨테이너 안에서** 돌린다:
+SSRF 이중 가드·MCP 프로토콜·전송 계층 상한·스텔스 회귀 등 **126건**이 들어 있다.
+런타임 의존성이 이미지에만 있으므로 **컨테이너 이미지 안에서** 돌린다. 일부 테스트가
+`docker-compose.yml`·`Dockerfile`·`start-both.sh` 를 읽어 배선을 검증하므로
+**저장소 루트를 통째로 마운트해야 한다:**
 
 ```bash
-docker exec chrome-cdp python3 -m pytest /srv/tests -q
+docker run --rm --network host -v "$PWD:/repo:ro" \
+  -e PYTHONPATH=/repo/insane-api:/srv \
+  --entrypoint sh local/chrome-cdp:0.11.0 \
+  -c "cd /tmp && python3 -m pytest /repo/insane-api/tests -q -p no:cacheprovider \
+      --ignore=/repo/insane-api/tests/test_mcp_humanize.py \
+      --ignore=/repo/insane-api/tests/test_mcp_selfcontained.py \
+      --ignore=/repo/insane-api/tests/test_stealth_regression.py \
+      --ignore=/repo/insane-api/tests/test_webrtc_guard.py"
+# → 87 passed, 5 skipped   (실측 2026-08-14)
 ```
 
-`tests/` 는 읽기 전용 바인드 마운트라 **테스트를 고쳐도 재빌드가 필요 없다.**
-컨테이너를 띄우지 않고 돌리려면 일회용 컨테이너를 쓴다:
+제외한 4개 파일은 **일회용 프로브 스택**(별도 CDP `:19222`, MCP `:19224`, UDP/TCP 리스너
+`:19226`·`:19227`)을 요구한다. 라이브 컨테이너를 건드리지 않으려고 테스트가 의도적으로
+`19xxx` 를 보게 돼 있다. 프로브가 없으면 그 19건은 **skip 이 아니라 fail 한다** — 조용한
+거짓 초록보다 시끄러운 실패가 낫다는 선택이다. 프로브를 세웠다면 `PHASE2_CDP_URL`·
+`MCP_PUBLIC_URL`·`UDP_PROBE_URL`·`TCP_PROBE_URL` 로 주소를 바꿔 끼우고 `--ignore` 를 뺀다.
 
-```bash
-docker run --rm \
-  -v "$PWD/insane-api/tests:/srv/tests:ro" \
-  -v "$PWD/insane-api/server.py:/srv/server.py:ro" \
-  -v "$PWD/insane-api/cloak_executor.py:/srv/cloak_executor.py:ro" \
-  local/chrome-cdp:0.11.0 \
-  sh -c "pip install -q --root-user-action=ignore pytest==8.3.5; python3 -m pytest /srv/tests -q"
-```
-
-> 소스 마운트 `-v` 줄을 빼지 말 것. 빼면 이미지에 **구워진 빌드 시점 사본**을 검사하게 되어,
-> 코드를 고쳐도 테스트가 통과하는 거짓 초록이 된다.
+> **주의 — 두 가지 거짓 신호가 있다.**
+> - `docker exec chrome-cdp python3 -m pytest /srv/tests -q` 는 **21건이 실패한다.**
+>   이미지 안에는 `Dockerfile`·`start-both.sh` 가 없어 배선 테스트가 `FileNotFoundError`
+>   로 떨어지기 때문이다. 코드 결함이 아니라 **잘못된 실행 방법**이다.
+> - 반대로 소스를 마운트하지 않고 이미지만으로 돌리면 **빌드 시점 사본**을 검사하게 되어,
+>   저장소 코드를 고쳐도 통과하는 거짓 초록이 된다. `-v "$PWD:/repo:ro"` 를 빼지 말 것.
 
 ## 레이아웃
 
 ```
-docker-compose.yml          단일 서비스 (두 포트), name: chrome-cdp 고정
+docker-compose.yml          단일 서비스 (세 포트), name: chrome-cdp 고정
 docker-compose.novnc.yml    선택적 화면 뷰어 오버레이
+.mcp.json                   cloak MCP 등록 — 클론하면 하네스가 자동으로 붙는다
 bin/insane-fetch            CLI
 novnc/                      noVNC 사이드카 (Dockerfile + start-novnc.sh)
 insane-api/                 빌드 컨텍스트
-  Dockerfile                베이스 이미지 + 엔진 의존성 + 두 역할
-  start-both.sh             cloakserve 와 API 를 띄우고, 하나가 죽으면 컨테이너를 내린다
-  server.py                 stdlib HTTP 프런트엔드 (SSRF 가드 1차)
+  Dockerfile                베이스 이미지 + 엔진 의존성 + 세 역할
+  requirements.txt          버전 핀 (전이 의존성 폐포까지 고정)
+  start-both.sh             베이스 entrypoint 의 Xvfb 위에 cloakserve·:9223·:9224·
+                            SSRF 프록시를 띄우고, 하나라도 죽으면 컨테이너를 내린다
+  server.py                 stdlib HTTP 프런트엔드 (:9223, SSRF 가드 1차)
   cloak_executor.py         CDP 실행기 (SSRF 가드 2차, 업스트림 JS 템플릿과 같은 JSON 봉투)
   cdp_bridge.py             임포트 시점 몽키패치 — 엔진을 CDP 로 돌린다
-  tests/                    pytest — SSRF 이중 가드 회귀
+  mcp_server.py             MCP 서버 (:9224) — 도구 10종, 전송 계층 가드
+  session.py                MCP 브라우저 세션 레지스트리 (수명·상한·유휴 회수)
+  ssrf_proxy.py             세션 Chrome 이 지나는 SSRF 가드 SOCKS5 프록시
+  tests/                    pytest 126건 — SSRF·MCP·전송 상한·스텔스·WebRTC 회귀
   vendor/                   업스트림 MIT 엔진 (sync-vendor.sh 가 가져온다)
     LICENSE                 업스트림 MIT 라이선스
     UPSTREAM_COMMIT.txt     핀 고정 커밋
@@ -446,6 +482,7 @@ patches/                    insane-search 플러그인을 직접 쓰는 사람�
 |---|---|---|
 | [insane-search](https://github.com/fivetaku/insane-search) | 우회 fetch 엔진 (`insane-api/vendor/` 에 vendored) | MIT |
 | [CloakBrowser](https://github.com/CloakHQ/CloakBrowser) | 스텔스 Chromium 래퍼 (베이스 이미지) | MIT |
+| [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) | `:9224` 서버 (`mcp==2.0.0`, streamable HTTP) | MIT |
 | [noVNC](https://github.com/novnc/noVNC) | 선택적 화면 뷰어 오버레이 | MPL-2.0 |
 
 고정된 Chromium v146 바이너리는 자유 재배포 빌드라 구독이 필요 없다.
