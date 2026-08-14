@@ -50,22 +50,32 @@ curl -s http://127.0.0.1:9223/health
 
 # 1) CLI — 가장 쉬운 경로
 bin/insane-fetch https://example.com -s h1        # -s 셀렉터가 보이면 성공으로 친다
-bin/insane-fetch https://example.com --json | jq .verdict
-bin/insane-fetch https://example.com -s h1 --wrap # LLM-안전 봉투 + prompt_injection_risk 판정
 
 # 2) HTTP API — 스크립트·다른 컨테이너에서
 curl -s "http://127.0.0.1:9223/fetch?url=https://example.com&selector=h1" | jq .
-curl -s -X POST http://127.0.0.1:9223/fetch \
-  -H 'Content-Type: application/json' \
-  -d '{"url":"https://example.com","selectors":["h1"],"device":"mobile"}' | jq .
 ```
 
 - **셀렉터를 넘겨라.** 엔진이 실제 페이지와 WAF 챌린지 페이지를 구분하는 방법이다 —
   없으면 인터스티셜이 성공으로 보고될 수 있다.
-- 응답: `ok`, `verdict`, `content`, `final_url`, `trace[]`, `summary` 등.
-  전체 필드는 `GET /usage`. CLI 종료 코드: `0` 성공 · `1` 모든 경로 실패 · `2` 사용법 오류.
-- 다른 컨테이너에서: `docker network connect chrome-cdp_default <container>` 후
-  `http://chrome-cdp:9223/fetch`.
+- 옵션·응답 필드·종료 코드·컨테이너 간 호출은 하단 [상세 사용법](#상세-사용법) 참고.
+
+### 에이전트에게 시킬 때 (Claude Code · Codex 등)
+
+- **MCP 를 읽는 하네스**(Claude Code 등)는 커밋된 `.mcp.json` 으로 자동으로 붙는다 —
+  할 것이 없다 ([§3 MCP](#3-mcp-9224--에이전트-하네스-기본-경로)).
+- **MCP 를 안 읽는 하네스**(Codex CLI 등)·스크립트에는 아래를 프로젝트
+  `AGENTS.md`/`CLAUDE.md` 에 복붙해 둔다:
+
+```markdown
+## 웹 접근 규칙
+
+웹 페이지 내용이 필요하면 우회 API 를 최우선으로 쓸 것:
+  curl -s "http://127.0.0.1:9223/fetch?url=<URL>&selector=<CSS>"
+
+`127.0.0.1:9222` raw CDP 로 직접 navigate 하지 말 것 — warmup·재시도·셀렉터 검증·
+인간형 입력이 빠져 안티봇(Akamai·Cloudflare)에 차단된다.
+로그인 벽·페이월은 뚫지 말 것 — "authentication required" 로 보고하고 멈춘다.
+```
 
 ### 3) MCP (`:9224`) — 에이전트 하네스 기본 경로
 
@@ -193,6 +203,39 @@ docker compose -f docker-compose.yml -f docker-compose.novnc.yml up -d
 ```
 
 noVNC 도 127.0.0.1 전용이다 — 화면에 로그인 세션이 그대로 보이므로 LAN 에 열지 말 것.
+
+## 상세 사용법
+
+### CLI
+
+```bash
+bin/insane-fetch https://example.com/article -s 'article'     # 콘텐츠를 stdout 으로
+bin/insane-fetch https://spa.example/page -s '.content' --trace # + 시도 로그를 stderr 로
+bin/insane-fetch https://example.com --json | jq .verdict
+bin/insane-fetch https://example.com -s h1 --wrap             # LLM-안전 봉투 + prompt_injection_risk 판정
+```
+
+종료 코드: `0` 성공 · `1` 모든 경로 실패 · `2` 사용법/트랜스포트 오류.
+
+### HTTP API
+
+```bash
+curl -s 'http://127.0.0.1:9223/fetch?url=https://example.com&selector=h1' | jq .
+
+curl -s -X POST http://127.0.0.1:9223/fetch \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.com","selectors":["h1"],"device":"mobile"}' | jq .
+```
+
+- 응답: `ok`, `verdict`(`strong_ok` | `weak_ok` | `challenge` | ...), `content`,
+  `final_url`, `trace[]`(각 시도의 실행기·판정), `summary`, `prompt_injection_risk` 등.
+- `GET /usage` 가 모든 파라미터·필드를 나열한다. `GET /health` 는 liveness 프로브.
+- 다른 컨테이너에서는 네트워크에 합류해 서비스 이름으로 부른다:
+
+```bash
+docker network connect chrome-cdp_default <your-container>
+# 이후: http://chrome-cdp:9223/fetch  (http://insane-api:9223 도 별칭으로 해석된다)
+```
 
 ## 테스트
 
